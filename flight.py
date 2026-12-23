@@ -38,14 +38,19 @@ class Flight:
         self.motion = self.nose.copy()
         self.burn = 0.
         self.rates = V()
-        self.aoa = self.stress = self.stall_time = 0.
+        self.aoa = self.stall_time = 0.
         self.stalled = self.override = False
         self.speed = 230
+        self.spin = 0.
 
     def fly(self, dt, keys):
         rudder, pull, boost = steer(keys)
         roll = int(keys[pg.K_e])-int(keys[pg.K_q])
         self.override = bool(keys[pg.K_c])
+        if not self.override:
+            self.spin = max(0,self.spin-3*dt)
+        if self.override and not self.stalled:
+            self.spin += abs(self.rates.z)*dt
         self.burn += (float(bool(boost))-self.burn)*(1-math.exp(-9*dt))
         # 机体坐标系逐轴旋转，跨过垂直姿态时也不依赖欧拉角积分。
         f,r,u = self.nose,self.wing,self.lift
@@ -53,6 +58,8 @@ class Flight:
         control = min(1,max(.32,self.speed/190),max(.62,1-(self.speed-265)*.0026))
         if self.stalled:
             control *= .42
+        if self.override and not self.stalled:
+            control = max(.88,control)
         demand = V(roll*math.pi,rudder*.58,pull*(4.6 if self.override else 1.12))*control
         delta = V()
         for i in range(3):
@@ -71,7 +78,7 @@ class Flight:
                 f = rotate_toward(f,V(0,-1,0),dt*1.6)
         else:
             f = f.rotate_rad(-delta.z,r)
-            cap = math.radians(118 if self.override else 14)
+            cap = math.radians(180 if self.override else 14)
             error = math.acos(max(-1,min(1,f.dot(self.motion))))
             if error>cap:
                 f = rotate_toward(f,self.motion,min(error-cap,dt*5))
@@ -79,9 +86,9 @@ class Flight:
         self.lift = f.cross(r).normalize()
         self.wing = self.lift.cross(self.nose).normalize()
         # 速度方向滞后于机头，失速后下沉。松杆不自动滚平。
-        desired = (f-UP*.55).normalize() if self.stalled else f
-        response = .48 if self.override and not self.stalled else 5
-        self.motion = self.motion.lerp(desired,1-math.exp(-response*dt)).normalize()
+        desired = (f-UP*max(0,.55-.46*self.stall_time)).normalize() if self.stalled else f
+        response = .22 if self.override and not self.stalled else 5
+        self.motion = rotate_toward(self.motion,desired,self.motion.angle_to(desired)*math.pi/180*(1-math.exp(-response*dt)))
         self.aoa = math.atan2(-self.motion.dot(self.lift),self.motion.dot(f))
         yaw = math.atan2(f.x,f.z)
         self.yaw = yaw if abs(f.y)<.999999 else self.yaw
@@ -95,11 +102,9 @@ class Flight:
             self.stall_time += dt
             if self.stall_time>.85 and not self.override and pull<=0 and self.speed>155 and abs(self.aoa)<.25:
                 self.stalled = False
-                self.stress = 0
+                self.spin = 0
         else:
-            unsafe = abs(self.aoa)>.48 or (self.override and self.speed<145 and abs(pull))
-            self.stress = max(0,self.stress+dt*(1 if unsafe else -2))
-            if self.stress>.57:
+            if self.spin>=6*math.pi:
                 self.stall_time = 0
                 self.stalled = True
         self.pos += self.motion*self.speed*dt

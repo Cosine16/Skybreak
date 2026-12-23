@@ -75,7 +75,11 @@ for fps in (30,60,120):
     g=m.Mission()
     for _ in range(fps):
         g.fly(1/fps,keys(p.K_w,p.K_c))
-    assert g.stalled, (fps,g.stress)
+    assert not g.stalled
+    for i in range(5*fps):
+        g.fly(1/fps,keys(p.K_w,p.K_c))
+        if g.stalled:break
+    assert g.stalled and g.spin>=6*m.math.pi
     for _ in range(3*fps):
         g.fly(1/fps,keys(p.K_LSHIFT))
     assert not g.stalled and g.speed>230
@@ -160,6 +164,8 @@ m1=m.Missile(g.pos+V(0,0,2400),None,direction=V(0,0,-1),speed=480)
 far=m.warning_interval(m1,g.pos,g.motion*g.speed)
 m1.pos.z=360
 assert m.warning_interval(m1,g.pos,g.motion*g.speed)<far
+g.gear.discard("PDS")
+g.gear.discard("EW")
 g.shots=[m1]
 g.update(1/60,keys())
 assert g.warning>0
@@ -239,6 +245,8 @@ events=[]
 saved_sound=m.sound
 m.sound=events.append
 g=m.Mission()
+g.gear.discard("PDS")
+g.gear.discard("EW")
 g.shots=[m.Missile(g.pos+V(70,0,180),None,direction=-g.nose)]
 for i in range(45):
     g.update(1/60,keys())
@@ -254,6 +262,7 @@ assert turn.speed<220
 g=m.Mission()
 near=m.Missile(g.pos+V(0,0,-570),None,direction=-g.nose,speed=460)
 closing=m.Missile(g.pos+V(0,0,650),None,direction=-g.nose,speed=530)
+g.gear.discard("EW")
 g.shots=[near,closing]
 g.update(1/60,keys())
 assert g.danger==3
@@ -268,7 +277,7 @@ for fps in (30,60,120):
         g.update(1/fps,keys(p.K_c,p.K_w))
         if i%10==0:original(g)
     print("PEAK",fps,g.peak)
-    assert g.peak>90 and g.stalled and g.trace
+    assert g.peak>150 and not g.stalled and g.trace
     for i in range(fps*4):
         g.update(1/fps,keys(p.K_LSHIFT))
     assert not g.stalled and g.load<.1
@@ -309,7 +318,7 @@ g.update(.016,keys())
 assert g.assists==1 and all(e in g.enemies for e in g.locks)
 for wave in range(1,4):
     m.soundtrack(g)
-    assert p.mixer.Channel(4).get_sound() is m.sounds[wave]
+    assert p.mixer.music.get_busy()
     original(g)
     if wave==3:
         boss=next(e for e in g.enemies if e.boss)
@@ -320,7 +329,7 @@ for wave in range(1,4):
 assert g.state=="CLEAR"
 m.soundtrack(g)
 original(g)
-assert p.mixer.Channel(4).get_sound() is m.sounds[4]
+assert p.mixer.music.get_busy()
 print("V0.9 PASS")
 
 g=m.Mission()
@@ -347,3 +356,76 @@ for age,expected in ((.13,[False,False,True]),(.25,[False,True,True]),(.34,[True
         states.append(bool(e.evade))
     assert states==expected
 print("AI CYCLE PASS")
+
+from unittest.mock import patch
+from fleet import Sortie, Shell
+cfg=Sortie()
+cfg.change(p.K_LEFT)
+cfg.change(p.K_DOWN)
+cfg.change(p.K_RIGHT)
+cfg.change(p.K_1)
+assert cfg.waves==[1,1] and "MLAA" not in cfg.gear
+g=m.Mission(cfg)
+assert any(e.ship for e in g.enemies)
+for i in range(65):g.update(1/60,keys(p.K_SPACE))
+assert not g.shots
+
+g=m.Mission()
+a,b,c=g.enemies[:3]
+g.locks={a:1,b:1}
+g.weapons(.01,keys(p.K_SPACE),g.nose,g.wing,{})
+assert g.rack==[5,5,0] and len(g.shots)==2
+g.locks={c:1}
+g.weapons(.01,keys(p.K_SPACE),g.nose,g.wing,{})
+assert len(g.shots)==3 and g.rack[-1]==5
+
+g=m.Mission()
+def hostile(z,radar=False):
+    return m.Missile(g.pos+V(0,0,z),None,direction=-g.nose,radar=radar)
+assert not g.protect(hostile(-200,True))
+assert g.protect(hostile(200,True))
+assert not g.protect(hostile(200,True))
+with patch("fleet.random.random",return_value=0):
+    auto=hostile(800)
+    radar=hostile(800,True)
+    g.protect(auto)
+    g.protect(radar)
+    assert auto.scrambled and not radar.scrambled
+g.damage(20)
+assert g.shield==30 and g.hp==100
+g.shells=[Shell(g.pos+V(0,0,25),V(0,0,-1000))]
+g.tick_systems(.02,keys())
+assert g.shield==27
+for _ in range(550):g.tick_systems(.02,keys())
+assert g.shield==50
+g.damage(60)
+assert g.hp==90 and g.shield==0
+
+g=m.Mission()
+g.update(.02,keys(p.K_g))
+assert len(g.allies)==3 and g.choose(g.enemies[0]).drone
+assert g.allies[0].pos.distance_to(g.enemies[0].pos)<g.allies[0].old.distance_to(g.enemies[0].pos)
+e=g.enemies[0]
+e.timer=0
+e.yaw=m.math.pi
+g.update(.02,keys())
+assert any(s.victim and s.victim.drone for s in g.shots)
+g.state="FLY"
+original(g)
+g=m.Mission(Sortie([2]))
+g.state="FLY"
+assert all(e.ship for e in g.enemies)
+e=g.enemies[0]
+e.pos=V(0,10,620)
+e.timer=e.ciws=e.rail=0
+g.ship_ai(e,.016,None,m.Missile)
+assert g.shots[0].radar and g.shells and e.mark is not None
+e.rail=0
+g.ship_ai(e,.016,None,m.Missile)
+assert g.shield==18 and e.mark is None
+original(g)
+for i in range(550):
+    g.update(1/60,keys(p.K_g) if i==30 else keys())
+    if i%20==0:original(g)
+assert p.mixer.music.get_busy()
+print("SORTIE / RACK / DEFENSE / DRONES / DDG / MUSIC PASS")

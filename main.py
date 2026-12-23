@@ -1,5 +1,7 @@
 """裂空行动 · 海峡拦截"""
 import math
+from pathlib import Path
+from fleet import Systems, Sortie, TYPES, GEAR, NAMES
 import random
 from dataclasses import dataclass, field
 import pygame as pg
@@ -26,6 +28,10 @@ class Bandit:
     mode: str = "PATROL"
     disengage: float = 0
     boss: bool = False
+    ship: bool = False
+    ciws: float = 1
+    rail: float = 5
+    mark: V = None
 
 
 @dataclass
@@ -39,6 +45,10 @@ class Missile:
     blind: float = 0
     passed: bool = False
     fusion: bool = False
+    victim: object = None
+    radar: bool = False
+    checked: bool = False
+    scrambled: bool = False
     trail: list = field(default_factory=list)
 
 
@@ -89,11 +99,13 @@ def guide(m, start, end, dt):
     if not m.speed:
         m.speed = 410 if hostile else 830
     m.age += dt
+    if m.scrambled:
+        m.life = min(.65,m.life)
     m.life -= dt
     m.blind = m.blind+dt if m.direction.dot(sight)<.32 else 0
     prediction = delta+(end-start)/dt*min(.7,delta.length()/m.speed)*.65
     limit = (205 if hostile else 450)/max(250,m.speed)
-    if m.blind==0 and prediction.length_squared()>.01:
+    if not m.scrambled and m.blind==0 and prediction.length_squared()>.01:
         new = rotate_toward(m.direction,prediction.normalize(),limit*dt)
         load = (new-m.direction).length()/(limit*dt)
         m.direction = new
@@ -135,11 +147,11 @@ def defend(e, shots, dt):
             return
 
 
-class Mission(Flight):
-    def __init__(self):
+class Mission(Flight,Systems):
+    def __init__(self,options=None):
         super().__init__()
         self.hp, self.wave = 100,0
-        self.time = self.cool = self.flare = self.flash = self.gun = 0
+        self.time = self.flare = self.flash = self.gun = 0
         self.evaded = self.warning = self.vapor = self.kick = 0.
         self.wakes = [[],[]]
         self.lag = V()
@@ -153,7 +165,7 @@ class Mission(Flight):
         self.overheat = False
         self.radio = ""
         self.radio_time = 0
-        self.wingman = self.pos+V(-160,35,130)
+        self.equipment(options)
         self.support = 7
         self.tracer = 0
         self.assists = 0
@@ -168,6 +180,9 @@ class Mission(Flight):
     def training(cls,score=None):
         g = cls()
         g.drill = True
+        g.shield = 0
+        g.gear -= {"PDS","SHIELD","EW"}
+        g.allies.clear()
         g.state = "FLY"
         g.score = score or [0,0,0]
         g.enemies.clear()
@@ -180,6 +195,7 @@ class Mission(Flight):
     def aerobatics(cls):
         g = cls()
         g.practice = True
+        g.allies.clear()
         g.state = "FLY"
         g.pos.y = 2300
         g.enemies.clear()
@@ -193,19 +209,30 @@ class Mission(Flight):
 
     def spawn(self):
         self.wave += 1
+        kind = self.options.waves[self.wave-1]
         f, r, _ = axes(self.yaw, 0)
-        for i, angle in enumerate([0,-.19,.19,-.86,1.16,2.3,-2.1,3.1,-1.45][:3+2*self.wave]):
+        for i, angle in enumerate([0,-.19,.19,-.86,1.16,2.3,-2.1,3.1,-1.45][:(min(5,self.wave+1) if kind==2 else 3+2*self.wave)]):
             dist = 2050+230*i
             p = self.pos + dist*(f*cos(angle)+r*sin(angle))
             p.y = max(400, self.pos.y+sin(angle*3)*350)
             self.enemies.append(Bandit(p, self.yaw+angle+2.45, timer=4+i*1.3,ace=i%3==1))
             pilot = self.enemies[-1]
             pilot.rank = 2 if pilot.ace else int(i%3==2)
-            pilot.boss = self.wave==3 and i==0
-            if pilot.boss:
-                pilot.rank, pilot.ace, pilot.hp = 2,True,12
+            if kind==2 or (kind==1 and i%4==3):
+                pilot.ship = True
+                pilot.pos.y = 10
+                pilot.hp = 10
+                pilot.mode = "DDG"
+                pilot.yaw = math.pi/2
+            elif kind==3 or (self.wave==len(self.options.waves) and i==0):
+                pilot.ace = True
+                pilot.rank = 2
+                pilot.boss = i==0
+                pilot.hp = 12 if pilot.boss else 4
         self.target = self.enemies[0]
-        self.radio = ("","塔台  /  拦截先遣机群，僚机已就位。","塔台  /  第二批增援进入海峡，注意侧翼。","塔台  /  发现王牌「白潮」，击落长机并清场！")[self.wave]
+        self.radio = f"塔台  /  第 {self.wave} 波 · {TYPES[kind]}    清除全部目标"
+        if any(e.boss for e in self.enemies):
+            self.radio += "    王牌「白潮」出现"
         self.radio_time = 4
         if self.wave>1:
             sound("radio")
@@ -235,16 +262,18 @@ class Mission(Flight):
         self.locks = {e:min(1,self.locks.get(e,0)+dt*1.2) for e in candidates[:3]}
 
         ready = [e for e,l in self.locks.items() if l==1]
-        if keys[pg.K_SPACE] and ready and not self.cool:
-            for i,e in enumerate(ready):
+        self.rack = [max(0,t-dt) for t in self.rack]
+        free = [i for i,t in enumerate(self.rack) if not t]
+        if "MLAA" in self.gear and keys[pg.K_SPACE] and ready and free:
+            for i,e in zip(free,ready):
                 self.shots.append(Missile(self.pos+r*(i-1)*6,e,direction=f.copy()))
                 self.locks.pop(e)
-            self.cool = 5
+                self.rack[i] = 5.
             sound("launch")
 
         self.reload = max(0,self.reload-dt)
         self.beam = max(0,self.beam-dt)
-        if keys[pg.K_k] and not self.reload:
+        if "RAIL" in self.gear and keys[pg.K_k] and not self.reload:
             if not self.charge:
                 sound("charge")
             self.charge += dt
@@ -294,11 +323,11 @@ class Mission(Flight):
                 self.hit(e,6)
 
     def special(self,dt,keys):
-        if keys[pg.K_h] and not self.fusion_cd and self.locks.get(self.target)==1 and self.illuminated(self.target):
+        if "FUSION" in self.gear and keys[pg.K_h] and not self.fusion_cd and self.locks.get(self.target)==1 and self.illuminated(self.target):
             self.shots.append(Missile(self.pos.copy(),self.target,direction=self.nose.copy(),fusion=True))
             self.fusion_cd = 14
             sound("launch")
-        firing = keys[pg.K_l] and not self.overheat
+        firing = "LASER" in self.gear and keys[pg.K_l] and not self.overheat
         if firing:
             active = min(dt,3-self.heat)
             self.heat += active
@@ -319,13 +348,13 @@ class Mission(Flight):
                 self.overheat = False
 
     def escort(self,dt):
-        f,r,_ = axes(self.yaw,0)
-        slot = self.pos-r*165+f*140+UP*35
-        self.wingman = self.wingman.lerp(slot,1-math.exp(-2*dt))
+        ally = next((a for a in self.allies if not a.drone),None)
+        if not ally:
+            return
         self.support -= dt
         if self.enemies and self.support<=0:
-            e = min(self.enemies,key=lambda e:e.pos.distance_to(self.wingman))
-            if e.pos.distance_to(self.wingman)<2600:
+            e = min(self.enemies,key=lambda e:e.pos.distance_to(ally.pos))
+            if e.pos.distance_to(ally.pos)<2600:
                 self.tracer = .17
                 self.support = 6
                 self.assists += 1
@@ -360,7 +389,7 @@ class Mission(Flight):
         self.time += dt
         for name in ("fusion_cd","blast","radio_time","tracer"):
             setattr(self,name,max(0,getattr(self,name)-dt))
-        for name in ("evaded", "confirm", "cool", "flare", "gun", "flash"):
+        for name in ("evaded", "confirm", "flare", "gun", "flash"):
             setattr(self, name, max(0, getattr(self, name)-dt))
         before = self.pos.copy()
         self.fly(dt, keys)
@@ -369,9 +398,14 @@ class Mission(Flight):
         self.pos.y = min(4500, self.pos.y)
         if self.pos.y <= 30:
             self.hp = 0
+        self.tick_systems(dt,keys)
         previous = {e:e.pos.copy() for e in self.enemies}
         for e in self.enemies:
-            delta = self.pos-e.pos
+            victim = self.choose(e)
+            if e.ship:
+                self.ship_ai(e,dt,victim,Missile)
+                continue
+            delta = (victim.pos if victim else self.pos)-e.pos
             dist = delta.length()
             angle = math.atan2(delta.x, delta.z)-e.yaw
             defend(e,self.shots,dt)
@@ -396,24 +430,27 @@ class Mission(Flight):
             if e.evade:
                 e.pos.y = max(140,e.pos.y+dt*e.side*(150 if e.ace else 52))
             if e.mode=="ATTACK" and e.timer <= 0 and 800 < dist < 3000 and axes(e.yaw,0)[0].dot(delta)>.78*dist:
-                self.shots.append(Missile(e.pos.copy(), None, direction=axes(e.yaw,0)[0]))
+                self.shots.append(Missile(e.pos.copy(), None, direction=axes(e.yaw,0)[0],victim=victim,radar=e.ace))
                 e.timer = 13-self.wave-e.rank
 
         if self.target is None and self.enemies:
-            self.target = max(self.enemies, key=lambda e: f.dot((e.pos-self.pos).normalize()))
+            self.target = max(self.enemies, key=lambda e: f.dot(e.pos-self.pos)/max(.01,e.pos.distance_to(self.pos)))
         self.weapons(dt, keys, f, r, previous)
         self.special(dt,keys)
         if not self.drill and not self.practice:
             self.escort(dt)
-        if keys[pg.K_f] and not self.flare and any(m.target is None for m in self.shots):
+        if keys[pg.K_f] and not self.flare and any(m.target is None and not m.victim for m in self.shots):
             self.flare = 5
-            self.shots = [m for m in self.shots if m.target]
+            self.shots = [m for m in self.shots if m.target or m.victim]
             for side in (-1,1):
                 for _ in range(10):
                     v = r*side*random.uniform(32,65)-f*20-u*15
                     self.sparks.append([self.pos+r*side*5-f*4,v,.52])
         for m in self.shots[:]:
             hostile = m.target is None
+            if hostile and (m.victim and m.victim not in self.allies or self.protect(m)):
+                self.shots.remove(m)
+                continue
             if m.fusion and not self.illuminated(m.target):
                 self.shots.remove(m)
                 self.explode(m.pos)
@@ -423,9 +460,12 @@ class Mission(Flight):
                 self.shots.remove(m)
                 continue
             old_relative = m.pos-before
-            result = guide(m,before if hostile else previous[m.target],
-                           self.pos if hostile else m.target.pos,dt)
-            if hostile and result!="hit" and not m.passed:
+            if m.victim:
+                result = guide(m,m.victim.old,m.victim.pos,dt)
+            else:
+                result = guide(m,before if hostile else previous[m.target],
+                               self.pos if hostile else m.target.pos,dt)
+            if hostile and not m.victim and result!="hit" and not m.passed:
                 relative = m.pos-self.pos
                 step = relative-old_relative
                 if old_relative.dot(step)<0<=relative.dot(step) and contact(old_relative,step,115)<=1:
@@ -437,16 +477,15 @@ class Mission(Flight):
             if m.fusion:
                 self.explode(m.target.pos if result=="hit" else m.pos)
             elif result=="miss":
-                if hostile:
+                if hostile and not m.victim:
                     self.evaded = 1.2
             elif hostile:
-                self.hp = max(0,self.hp-20)
-                self.flash = .35
+                self.damage(20,m.victim)
                 sound("boom")
             else:
                 self.hit(m.target,3)
         intervals = [warning_interval(m,self.pos,self.motion*self.speed)
-                     for m in self.shots if m.target is None]
+                     for m in self.shots if m.target is None and not m.victim]
         if intervals:
             period = min(intervals)
             severity = 3 if period<.20 else 2 if period<.46 else 1
@@ -472,7 +511,7 @@ class Mission(Flight):
         elif self.hp <= 0:
             self.state = "LOST"
         elif not self.enemies and not self.practice:
-            if self.wave == 3:
+            if self.wave == len(self.options.waves):
                 self.state = "CLEAR"
                 self.message("塔台  /  海峡安全，全队返航。")
             else:
@@ -540,43 +579,19 @@ def init_audio():
         sounds[name] = pg.mixer.Sound(buffer=samples)
 
 
-def make_score():
-    # 四段原创合成乐句。每个阶段共享节拍，末尾包络归零。
-    import array
-    if not pg.mixer.get_init():
-        return
-    for phase,notes in enumerate(((0,7,3,10,0,7,5,3),(0,3,7,12,10,7,5,3),
-                                  (0,12,7,3,0,10,7,1),(0,4,7,12,16,19,24,19)),1):
-        part = array.array("h")
-        n = 11025 if phase!=3 else 8820
-        for j,note in enumerate(notes):
-            hz = 110*2**(note/12)
-            for i in range(n):
-                t = i/44100
-                env = min(1,i/220,(n-i)/600)
-                pad = sin(math.tau*hz*t)+.4*sin(math.tau*2.002*hz*t)
-                bass = sin(math.tau*55*t)*math.exp(-6*t)
-                drum = sin(math.tau*(55*t+2*(1-math.exp(-40*t))))*math.exp(-22*t)
-                part.append(int(env*(2350*pad+2600*bass+(3200*drum if j%2==0 else 0))))
-        sounds[phase] = pg.mixer.Sound(buffer=part)
+def start_music():
+    if pg.mixer.get_init():
+        pg.mixer.music.load(str(Path(__file__).with_name("bgm.mp3")))
+        pg.mixer.music.set_volume(.42)
+        pg.mixer.music.play(-1)
 
 
 def soundtrack(g):
-    if 1 not in sounds:
+    if pg.mixer.get_init() and g.state!="FLY":
+        pg.mixer.music.set_volume(.42)
+    if not pg.mixer.get_init() or g.state!="FLY":
         return
-    music = pg.mixer.Channel(4)
-    if g.state=="CLEAR":
-        music.set_volume(.45)
-        music.play(sounds[4])
-        sound("radio")
-        return
-    if g.state!="FLY":
-        return
-    if not g.drill and not g.practice and music.get_sound() is not sounds[g.wave]:
-        music.play(sounds[g.wave],loops=-1)
-        if g.wave==1:
-            sound("radio")
-    music.set_volume(.11 if g.danger else .45)
+    pg.mixer.music.set_volume(.24 if g.danger else .42)
     wind = pg.mixer.Channel(5)
     if g.load>.12:
         if not wind.get_busy():
@@ -735,8 +750,66 @@ def observe(g,keys,dt,mouse=(0,0)):
         g.look.update(0,0)
 
 
+def hangar(opts):
+    veil = pg.Surface((W,H),pg.SRCALPHA)
+    veil.fill((3,16,30,215))
+    screen.blit(veil,(0,0))
+    label("SKYBREAK     /     0.9.1    +     海峡拦截",116,46,18,MINT)
+    label("出击准备",112,79,42)
+    label("KING’S COURT     /     BGM",930,95,16,MINT)
+    for x,w,title in [(114,490,"01    敌方编队"),(630,536,"02    机载系统")]:
+        pg.draw.rect(screen,"#102b40",(x,158,w,353),border_radius=10)
+        label(title,x+24,175,21,MINT)
+        pg.draw.line(screen,"#385568",(x+23,216),(x+w-23,216))
+    for i,value in enumerate([str(len(opts.waves))]+[TYPES[t] for t in opts.waves]):
+        y = 235+42*i
+        chosen = i==opts.selected
+        if chosen:
+            pg.draw.rect(screen,"#235064",(131,y-4,456,37),border_radius=5)
+        label("总波次" if not i else f"第 0{i} 波",144,y,18)
+        label(f"<   {value}   >" if chosen else value,450,y+12,19,MINT if chosen else WHITE,True)
+    label("↑ ↓ 选择行     ← → 修改     最多 5 波",140,476,15,"#9ab8cc")
+    for i,(name,gear) in enumerate(zip(NAMES,GEAR)):
+        y=230+38*i
+        enabled=gear in opts.gear
+        label(str(i+1),659,y,18,MINT)
+        label(name,707,y,18)
+        label("ON" if enabled else "OFF",1064,y,17,MINT if enabled else "#8290a3")
+    label("1–7 切换装备     J 机炮、F 干扰弹、G 无人机为标配",115,530,18)
+    label("W/S 俯仰    Q/E 滚转    A/D 方向舵    C 大迎角    Shift 加速    Tab 换目标",115,566,16,"#b5c9da")
+    label("F2 规避训练     F3 特技训练     F1 返回配置",115,628,18)
+    pg.draw.rect(screen,MINT,(873,611,292,58),border_radius=6)
+    label("ENTER     出击",1019,640,22,"#09263a",True)
+
+
+def destroyer(e):
+    def point(x,y,z):
+        return project(e.pos+V(x,y,z))
+    def face(color,*pts):
+        coords=[point(*pt) for pt in pts]
+        if all(coords):
+            pg.draw.polygon(screen,color,coords)
+    face("#283743",(-80,1,-11),(64,1,-11),(97,1,0),(66,-9,-10),(-76,-9,-10))
+    face("#3b4957",(-80,1,11),(64,1,11),(97,1,0),(66,-9,10),(-76,-9,10))
+    face("#86949e",(-80,1,-11),(64,1,-11),(97,1,0),(64,1,11),(-80,1,11))
+    for x,w,h in [(-38,12,10),(-14,10,17),(12,11,22),(48,8,8)]:
+        for z in (-8,8):
+            face("#536678",(x-w,1,z),(x+w,1,z),(x+w*.7,h,z*.7),(x-w*.7,h,z*.7))
+        face("#bac5c9",(x-w*.7,h,-5),(x+w*.7,h,-5),(x+w*.7,h,5),(x-w*.7,h,5))
+    a,b=point(12,20,0),point(12,37,0)
+    if a and b:
+        pg.draw.line(screen,WHITE,a,b,2)
+        pg.draw.circle(screen,RED,b,3)
+    if e.mark is not None and a and project(e.mark):
+        pg.draw.line(screen,"#ff8e79",a,project(e.mark),1)
+
+
 def render(g):
     global camera, forward, right, up, F
+    if g.state=="READY":
+        screen.fill("#0b344d")
+        hangar(g.options)
+        return
     F = g.zoom
     forward,right,up = g.nose,g.wing,g.lift
     viewing = g.look.length_squared()>.00001
@@ -784,16 +857,31 @@ def render(g):
         if p and 0<p[0]<W and 0<p[1]<H:
             pg.draw.line(screen,"#4686a0",p,(p[0]+14*cos(view_bank),p[1]-14*sin(view_bank)))
     if not g.practice and not g.drill:
-        buddy = project(g.wingman)
-        if buddy:
-            jet(g.wingman,g.yaw,0,0,True)
-            label("FRIEND  02",buddy[0],buddy[1]-24,15,MINT,True)
-            if g.tracer and project(g.aim):
-                pg.draw.line(screen,MINT,buddy,project(g.aim),2)
+        for ally in g.allies:
+            buddy = project(ally.pos)
+            if buddy:
+                jet(ally.pos,ally.yaw,0,0,True)
+                label(("UAV " if ally.drone else "僚机 ")+str(ally.hp),buddy[0],buddy[1]-24,15,MINT,True)
+                if g.tracer and not ally.drone and project(g.aim):
+                    pg.draw.line(screen,MINT,buddy,project(g.aim),2)
+    for shell in g.shells:
+        a,b = project(shell.pos),project(shell.pos-shell.velocity*.03)
+        if a and b:
+            pg.draw.line(screen,"#ff9f56",a,b,3)
+    for start,end,color,life in g.lines:
+        a,b = project(start),project(end)
+        if a and b:
+            pg.draw.line(screen,color,a,b,6)
+            pg.draw.line(screen,WHITE,a,b,2)
+    if any(e.mark is not None for e in g.enemies):
+        label("舰载轨道炮充能",640,214,19,RED,True)
     for e in g.enemies:
         p = project(e.pos)
         if p and 35<p[0]<1245 and 45<p[1]<675:
-            jet(e.pos,e.yaw,0,e.side*.95 if e.evade else 0,True)
+            if e.ship:
+                destroyer(e)
+            else:
+                jet(e.pos,e.yaw,0,e.side*.95 if e.evade else 0,True)
             x,y = p
             selected = e is g.target
             progress = g.locks.get(e,0)
@@ -802,7 +890,7 @@ def render(g):
             if lit:
                 pg.draw.circle(screen,c,(x,y),27,2)
             pg.draw.polygon(screen,c,[(x+18*cos(i*math.pi/4),y+18*sin(i*math.pi/4)) for i in range(8)],2)
-            rank = "白潮" if e.boss else ("STD","ELITE","ACE")[e.rank]
+            rank = f"驱逐舰 {math.ceil(e.hp)}" if e.ship else "白潮" if e.boss else ("STD","ELITE","ACE")[e.rank]
             label(rank+("  "+e.mode if selected or e.evade else ""),x,y-45,14,c,True)
             label(f"{int(e.pos.distance_to(g.pos))} m",x,y+46,16,c,True)
             if progress:
@@ -836,6 +924,11 @@ def render(g):
         if a and z:
             pg.draw.line(screen,"#ffb448",a,z,3)
             pg.draw.circle(screen,"#fffad2",a,3)
+    if g.shimmer:
+        bubble = pg.Surface((W,H),pg.SRCALPHA)
+        pg.draw.ellipse(bubble,(72,198,255,int(g.shimmer*130)),(315,388,650,307))
+        pg.draw.ellipse(bubble,(135,239,255,int(g.shimmer*590)),(315,388,650,307),4)
+        screen.blit(bubble,(0,0))
     if g.laser and not viewing:
         end = project(g.endpoint)
         start = project(g.pos+g.nose*10)
@@ -874,7 +967,7 @@ def render(g):
         pg.draw.line(screen,WHITE,(x,64),(x,51 if (int(heading)+i)%5==0 else 58),2)
     label(f"[ {int(heading):03} ]",640,83,21,WHITE,True)
     if not g.drill and not g.practice:
-        label(f"WAVE  0{g.wave}    /    HOSTILES  {len(g.enemies)}",30,26,17)
+        label(f"WAVE  {g.wave}/{len(g.options.waves)}    /    HOSTILES  {len(g.enemies)}",30,26,17)
     for x,title,value in [(375,"SPD",int(g.speed*3.6)),(905,"ALT",int(g.pos.y))]:
         label(title,x,395,18,WHITE,True)
         label(str(value),x,421,27,WHITE,True)
@@ -887,6 +980,8 @@ def render(g):
     if path:
         pg.draw.circle(screen,"#ffe494",path,7,2)
     label(f"BANK {math.degrees(g.bank):+.0f}°   PITCH {math.degrees(g.pitch):+.0f}°",905,455,15,WHITE,True)
+    if g.override and not g.stalled:
+        label(f"AOA   {g.spin/math.tau:.1f} / 3",640,304,16,MINT,True)
     if g.stalled:
         label("失速   松开 C 和 W，按 Shift 加速",640,220,26,"#ffb54d",True)
     count = sum(l==1 for l in g.locks.values())
@@ -897,8 +992,15 @@ def render(g):
         screen.blit(panel,(x,y))
         pg.draw.rect(screen,"#adbdc8",(x,y,w,h),1)
     label("FLR   "+(f"{g.flare:.1f}" if g.flare else "READY"),1048,520,18)
-    label(f"MLAA   {count}/3",1048,547,28,"#ffef85")
-    label(f"RACK   {g.cool:.1f}" if g.cool else "RACK   READY",1048,588,16)
+    label(f"MLAA  {g.rack.count(0)}/3   锁 {count}" if "MLAA" in g.gear else "MLAA   OFF",1048,550,20,"#ffef85")
+    if "MLAA" in g.gear:
+        for i,t in enumerate(g.rack):
+            x = 1048+i*65
+            pg.draw.rect(screen,"#29495f",(x,582,58,24))
+            pg.draw.rect(screen,MINT,(x,603,int(58*(1-t/5)),3))
+            label(f"{t:.1f}" if t else "RDY",x+29,593,14,WHITE,True)
+    if "RAIL" not in g.gear:
+        rail="OFF"
     label("RAIL    "+rail,1048,616,19,"#99faff")
     label(f"HULL    {g.hp}",1048,652,20)
     pg.draw.rect(screen,WHITE,(1185,663,g.hp*.58,7))
@@ -928,13 +1030,14 @@ def render(g):
         color = "#ff5039" if m.target is None else "#5cecff"
         pg.draw.line(screen,color,center-a*11,center,2)
         pg.draw.polygon(screen,color,[center+a*6,center-a.rotate(45)*6,center-a.rotate(-45)*6])
-    incoming = [m for m in g.shots if m.target is None]
+    incoming = [m for m in g.shots if m.target is None and not m.victim]
     if incoming:
         velocity = g.motion*g.speed
         threat = min(incoming,key=lambda m:(warning_interval(m,g.pos,velocity),m.pos.distance_to(g.pos)))
         grade = ("TRACK","TRACK","CLOSING","BREAK")[g.danger]
         delta = threat.pos-g.pos
-        label(f"{grade}   {int(delta.length())} m    /    {int(threat.speed)} m/s    [F] 干扰弹",640,122,23,RED if g.danger==3 else "#ffdb76",True)
+        seeker = "RADAR" if threat.radar else "AUTO"
+        label(f"{grade}   {seeker}   {int(delta.length())} m    /    {int(threat.speed)} m/s    [F] 干扰弹",640,122,23,RED if g.danger==3 else "#ffdb76",True)
         for m in incoming:
             d = m.pos-g.pos
             bearing = math.atan2(d.dot(right),d.dot(forward))
@@ -963,8 +1066,16 @@ def render(g):
                 pg.draw.circle(screen,MINT,(x,y),2)
         pg.draw.circle(screen,WHITE,(1140,340),4)
     elif not g.drill:
-        d = g.wingman-g.pos
-        pg.draw.circle(screen,MINT,(110+d.dot(rr)/45,606-d.dot(rf)/45),4)
+        for ally in g.allies:
+            d=ally.pos-g.pos
+            v=pg.Vector2(d.dot(rr),-d.dot(rf))/45
+            if v.length()>76:
+                v.scale_to_length(76)
+            pg.draw.circle(screen,MINT,pg.Vector2(110,606)+v,4)
+        label(f"SHIELD   {int(g.shield):02d} / 50" if "SHIELD" in g.gear else "SHIELD   OFF",26,405,16,"#91e8ff")
+        label("PDS   "+("OFF" if "PDS" not in g.gear else f"{g.pds:.1f}" if g.pds else "READY"),26,430,16)
+        label("EW    "+("OFF" if "EW" not in g.gear else "偏转成功" if g.jam else "AUTO"),26,455,16,MINT)
+        label("G   UAV    "+(f"{g.deploy:.1f}" if g.deploy else "READY"),26,480,16)
         if g.radio_time:
             label(g.radio,640,182,19,MINT,True)
         boss = next((e for e in g.enemies if e.boss),None)
@@ -972,8 +1083,8 @@ def render(g):
             label(f"白潮    {max(0,boss.hp):.1f} / 12",1100,35,19,RED,True)
     active = any(m.fusion for m in g.shots)
     status = "保持照射" if active else f"{g.fusion_cd:.1f}" if g.fusion_cd else "LOCK" if g.locks.get(g.target)==1 else "搜索"
-    label("H   FUSION   "+status,1030,452,16,"#ffda8f")
-    label("L   LASER    "+("冷却" if g.overheat else f"{g.heat/3:.0%}"),1030,480,16,RED if g.overheat else WHITE)
+    label("H   FUSION   "+(status if "FUSION" in g.gear else "OFF"),1030,452,16,"#ffda8f")
+    label("L   LASER    "+("OFF" if "LASER" not in g.gear else "冷却" if g.overheat else f"{g.heat/3:.0%}"),1030,480,16,RED if g.overheat else WHITE)
     if active:
         label("保持照射 · 不要切换目标",640,275,17,"#ffe884",True)
     if g.drill:
@@ -991,7 +1102,7 @@ def render(g):
         title = {"READY":"裂空行动","PAUSE":"暂停","CLEAR":"海峡安全","LOST":"任务失败"}[g.state]
         label("S K Y B R E A K    /    01    +    海峡拦截",640,120,20,MINT,True)
         label(title,640,205,68,WHITE,True)
-        summary = "击落三批共 21 架敌机，保护海峡" if g.state=="READY" else f"任务用时  {g.time:.1f} 秒"
+        summary = f"任务用时  {g.time:.1f} 秒"
         if g.state=="CLEAR":
             summary = f"塔台  /  海峡安全，全队返航。  {g.time:.1f} 秒   僚机支援 {g.assists} 次"
         label(summary,640,289,22,WHITE,True)
@@ -1011,11 +1122,11 @@ def main():
     pg.init()
     screen = pg.display.set_mode((W,H),pg.SCALED)
     smoke = pg.Surface((W,H),pg.SRCALPHA)
-    pg.display.set_caption("SKYBREAK  /  裂空行动  v0.9")
+    pg.display.set_caption("SKYBREAK  /  裂空行动  v0.9.1")
     fonts, sounds = {}, {}
     fontpath = pg.font.match_font("microsoftyahei,simhei,simsun,notosanscjksc")
     init_audio()
-    make_score()
+    start_music()
     sky = pg.Surface((W,1200))
     for y in range(1200):
         pg.draw.line(sky,pg.Color("#12498c").lerp("#d3edf0",(y/1200)**3),(0,y),(W,y))
@@ -1023,7 +1134,8 @@ def main():
     islands = [(rng.randrange(-14000,14000),rng.randrange(-14000,14000),rng.randrange(250,850),rng.randrange(60,210)) for _ in range(95)]
     ripples = [(rng.randrange(10000),rng.randrange(10000)) for _ in range(850)]
     clock = pg.time.Clock()
-    game = Mission()
+    options = Sortie()
+    game = Mission(options)
     pg.key.stop_text_input()
     while True:
         dt = min(clock.tick(60)/1000,.05)
@@ -1043,6 +1155,9 @@ def main():
                 continue
             taps.add(event.key)
             k = event.key
+            if game.state=="READY" and k in (pg.K_UP,pg.K_DOWN,pg.K_LEFT,pg.K_RIGHT,*range(pg.K_1,pg.K_7+1)):
+                options.change(k)
+                continue
             if k == pg.K_ESCAPE:
                 return
             if k==pg.K_F3 or (game.practice and k==pg.K_r):
@@ -1051,12 +1166,12 @@ def main():
                 continue
             if k in (pg.K_F1,pg.K_F2) or (game.drill and k==pg.K_r):
                 mixer_action("stop")
-                game = Mission() if k==pg.K_F1 else Mission.training(game.score if game.drill else None)
+                game = Mission(options) if k==pg.K_F1 else Mission.training(game.score if game.drill else None)
                 continue
             if k == pg.K_r or (k==pg.K_RETURN and game.state!="FLY"):
                 if game.state!="PAUSE" or k==pg.K_r:
                     mixer_action("stop")
-                    game = Mission()
+                    game = Mission(options)
                 mixer_action("unpause")
                 game.state = "FLY"
             elif k==pg.K_p and game.state in ("FLY","PAUSE"):
@@ -1068,7 +1183,7 @@ def main():
             from collections import defaultdict
             pressed = pg.key.get_pressed()
             keys = defaultdict(int)
-            for name in ("a","d","q","e","t","v","LALT","w","s","LEFT","RIGHT","UP","DOWN","LSHIFT","RSHIFT","b","c","j","k","h","l","x","f","SPACE"):
+            for name in ("a","d","q","e","t","v","LALT","w","s","LEFT","RIGHT","UP","DOWN","LSHIFT","RSHIFT","b","c","j","k","h","l","g","x","f","SPACE"):
                 key = getattr(pg,"K_"+name)
                 keys[key] = pressed[key] or key in taps
             keys[pg.K_f] |= pg.mouse.get_pressed()[2]
