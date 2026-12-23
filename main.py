@@ -23,6 +23,10 @@ class Bandit:
     yaw: float
     hp: int = 3
     timer: float = 6
+    evade: float = 0
+    recovery: float = 0
+    side: int = 1
+    ace: bool = False
 
 
 @dataclass
@@ -104,7 +108,7 @@ def guide(m, start, end, dt):
     m.life -= dt
     m.blind = m.blind+dt if m.direction.dot(sight)<.32 else 0
     prediction = delta+(end-start)/dt*min(.7,delta.length()/m.speed)*.65
-    limit = (205 if hostile else 780)/max(250,m.speed)
+    limit = (205 if hostile else 450)/max(250,m.speed)
     if m.blind==0 and prediction.length_squared()>.01:
         new = rotate_toward(m.direction,prediction.normalize(),limit*dt)
         load = (new-m.direction).length()/(limit*dt)
@@ -123,6 +127,29 @@ def guide(m, start, end, dt):
     return "flight"
 
 
+def warning_interval(m, pos, velocity):
+    d = pos-m.pos
+    distance = max(1,d.length())
+    closing = (m.direction*m.speed-velocity).dot(d)/distance if m.direction else 0
+    return max(.105,min(.82,distance/3100,distance/max(1,closing)*.19))
+
+
+def defend(e, shots, dt):
+    e.evade = max(0,e.evade-dt)
+    e.recovery = max(0,e.recovery-dt)
+    if e.recovery:
+        return
+    for m in shots:
+        if m.target is not e or m.age<.15 or m.direction is None:
+            continue
+        delta = e.pos-m.pos
+        if delta.length() < (680 if e.ace else 900) and m.direction.dot(delta)>0:
+            e.evade = 1.15
+            e.recovery = 9
+            e.side = 1 if axes(e.yaw,0)[1].dot(delta)>=0 else -1
+            return
+
+
 class Mission:
     def __init__(self):
         self.pos = V(0, 750, 0)
@@ -131,6 +158,8 @@ class Mission:
         self.nose,self.wing,self.lift = axes(0,0)
         self.motion = self.nose.copy()
         self.evaded = 0
+        self.warning = self.burn = self.vapor = self.kick = 0.
+        self.wakes = [[],[]]
         self.aoa = self.stress = self.stall_time = 0.
         self.stalled = self.override = False
         self.speed, self.hp, self.wave = 230, 100, 0
@@ -147,7 +176,7 @@ class Mission:
             dist = 2050+230*i
             p = self.pos + dist*(f*cos(angle)+r*sin(angle))
             p.y = max(400, self.pos.y+sin(angle*3)*350)
-            self.enemies.append(Bandit(p, self.yaw+angle+2.45, timer=4+i*1.3))
+            self.enemies.append(Bandit(p, self.yaw+angle+2.45, timer=4+i*1.3,ace=i%3==1))
         self.target = self.enemies[0]
 
     def burst(self, p):
@@ -223,6 +252,7 @@ class Mission:
         rudder, pull, boost = steer(keys)
         roll = int(keys[pg.K_e])-int(keys[pg.K_q])
         self.override = bool(keys[pg.K_c])
+        self.burn += (float(bool(boost))-self.burn)*(1-math.exp(-9*dt))
         # 机体坐标系逐轴旋转，跨过垂直姿态时也不依赖欧拉角积分。
         f,r,u = self.nose,self.wing,self.lift
         control = .42 if self.stalled else 1
@@ -267,6 +297,16 @@ class Mission:
                 self.stall_time = 0
                 self.stalled = True
         self.pos += self.motion*self.speed*dt
+        intensity = min(1,max(0,(abs(self.aoa)-.18)/.46))
+        if intensity>.62 and self.vapor<.62 and not self.kick:
+            self.kick = .65
+            sound("rush")
+        self.kick = max(0,self.kick-dt)
+        self.vapor += (intensity-self.vapor)*(1-math.exp(-15*dt))
+        for side,trail in zip((-1,1),self.wakes):
+            trail[:] = [(pt,age+dt) for pt,age in trail if age<.42]
+            if self.vapor>.12:
+                trail.append((self.pos+self.wing*side*8.8-self.nose*3.6,0))
 
     def update(self, dt, keys):
         self.time += dt
@@ -283,14 +323,20 @@ class Mission:
             delta = self.pos-e.pos
             dist = delta.length()
             angle = math.atan2(delta.x, delta.z)-e.yaw
-            e.yaw += max(-.46, min(.46, math.atan2(sin(angle), cos(angle))))*dt
-            e.pos += axes(e.yaw, 0)[0]*172*dt
+            defend(e,self.shots,dt)
+            if e.evade:
+                e.yaw += e.side*dt*(2.7 if e.ace else 1.35)
+            else:
+                e.yaw += max(-.46, min(.46, math.atan2(sin(angle), cos(angle))))*dt
+            e.pos += axes(e.yaw, 0)[0]*dt*((310 if e.ace else 212) if e.evade else 172)
             e.pos.y += (delta.y*.16+32*sin(self.time+e.timer*.3))*dt
             e.timer -= dt
-            if e.timer <= 0 and 800 < dist < 3000 and axes(e.yaw,0)[0].dot(delta)>.78*dist:
+            if e.evade:
+                e.pos.y = max(140,e.pos.y+dt*e.side*(150 if e.ace else 52))
+            if not e.evade and e.timer <= 0 and 800 < dist < 3000 and axes(e.yaw,0)[0].dot(delta)>.78*dist:
                 self.shots.append(Missile(e.pos.copy(), None, direction=axes(e.yaw,0)[0]))
                 e.timer = 13-self.wave
-                sound("alert")
+
         if self.target is None and self.enemies:
             self.target = max(self.enemies, key=lambda e: f.dot((e.pos-self.pos).normalize()))
         self.weapons(dt, keys, f, r, previous)
@@ -320,6 +366,18 @@ class Mission:
                 sound("boom")
             else:
                 self.hit(m.target,3)
+        intervals = [warning_interval(m,self.pos,self.motion*self.speed)
+                     for m in self.shots if m.target is None]
+        if intervals:
+            period = min(intervals)
+            self.warning = min(period,self.warning)-dt
+            if self.warning<=0:
+                sound("urgent" if period<.26 else "alert")
+                self.warning = period
+        else:
+            self.warning = 0
+            if "alert" in sounds:
+                pg.mixer.Channel(1).stop()
         for s in self.sparks:
             s[0] += s[1]*dt
             s[2] -= dt
@@ -344,6 +402,9 @@ def stop_charge():
 
 
 def sound(name):
+    if name in ("alert","urgent","rush") and name in sounds:
+        pg.mixer.Channel(2 if name=="rush" else 1).play(sounds[name])
+        return
     if name in ("charge","rail") and name in sounds:
         pg.mixer.Channel(0).play(sounds[name])
         return
@@ -356,7 +417,7 @@ def init_audio():
     if not pg.mixer.get_init():
         return
     pg.mixer.set_num_channels(24)
-    pg.mixer.set_reserved(1)
+    pg.mixer.set_reserved(3)
     rng = random.Random(7)
     for name,duration in [("charge",1),("rail",1.25)]:
         samples = array.array("h")
@@ -374,12 +435,16 @@ def init_audio():
                     wave += 1.6*sin(560*t)*math.exp(-18*(t-.075))
             samples.append(int(29000*math.tanh(.45*wave)))
         sounds[name] = pg.mixer.Sound(buffer=samples)
-    for name, hz, duration in [("launch",650,.42),("boom",60,.55),("gun",120,.09),("alert",990,.25)]:
+    for name, hz, duration in [("launch",650,.42),("boom",60,.55),("gun",120,.09),("alert",960,.085),("urgent",1460,.078),("rush",105,.58)]:
         samples = array.array("h")
         n = int(duration*44100)
         for i in range(n):
             wave = sin(6.283*hz*i/44100*(1-.4*i/n))
-            if name != "alert":
+            if name in ("alert","urgent"):
+                wave = 2*sin(math.tau*hz*i/44100)*min(1,i/120)
+            elif name=="rush":
+                wave = 1.7*wave+1.8*rng.uniform(-1,1)
+            else:
                 wave += rng.uniform(-.9,.9)
             samples.append(int(5500*wave*(1-i/n)))
         sounds[name] = pg.mixer.Sound(buffer=samples)
@@ -475,10 +540,46 @@ def project(p):
     return int(640+F*d.dot(right)/z), int(360-F*d.dot(up)/z)
 
 
+def effects(g):
+    if max(g.vapor,g.burn)<.015:
+        return
+    layer = pg.Surface((W,H),pg.SRCALPHA)
+    for side,trail in zip((-1,1),g.wakes):
+        if g.vapor>.05:
+            prev = None
+            for pt,age in reversed(trail):
+                xy = project(pt)
+                if not xy:
+                    break
+                if prev:
+                    alpha = int(185*g.vapor*max(0,1-age/.42))
+                    pg.draw.line(layer,(225,247,255,alpha),prev,xy,4)
+                prev = xy
+            for i in range(10):
+                points = [project(g.pos+right*side*x+up*(.3+i*.07)+forward*z)
+                          for x,z in [(1.3,4),(8-i*.38,-3),(2,-5-i*.35)]]
+                pg.draw.polygon(layer,(215,240,255,int((28+i*9)*g.vapor)),points)
+        if g.burn>.015:
+            base = g.pos+right*side*1.1+up*.5-forward*6.3
+            x,y = project(base)
+            pulse = 1+.08*sin(g.time*54+side)+.04*sin(g.time*93)
+            length = 12*g.burn*pulse
+            end = project(base-forward*length)
+            for radius in range(48,20,-4):
+                pg.draw.circle(layer,(79,154,255,int((50-radius)*4*g.burn)),(x,y),radius)
+            for width,fraction,color in [(19,1,(74,133,255)),(14,.82,(103,218,255)),(9,.62,(244,255,255))]:
+                tip = (int(x+(end[0]-x)*fraction),int(y+(end[1]-y)*fraction))
+                pg.draw.polygon(layer,(*color,int(245*g.burn)),[(x-width,y),(x+width,y),tip])
+                pg.draw.circle(layer,(*color,int(245*g.burn)),(x,y),width)
+    screen.blit(layer,(0,0))
+
+
 def render(g):
     global camera, forward, right, up
     forward,right,up = g.nose,g.wing,g.lift
-    camera = g.pos-forward*32+up*7
+    shake = g.kick*.18
+    camera = (g.pos-forward*(32+4*g.burn+7*g.vapor)
+              +up*(7+2*g.vapor+shake*sin(81*g.time))+right*shake*sin(107*g.time))
     # 世界竖直方向投影到相机平面，按高度带绘制倾斜地平线。
     screen.fill("#195479")
     slope = math.hypot(right.y,up.y)
@@ -516,14 +617,14 @@ def render(g):
     for e in g.enemies:
         p = project(e.pos)
         if p and 35<p[0]<1245 and 45<p[1]<675:
-            jet(e.pos,e.yaw,0,0,True)
+            jet(e.pos,e.yaw,0,e.side*.95 if e.evade else 0,True)
             x,y = p
             selected = e is g.target
             progress = g.locks.get(e,0)
             c = "#ff933a" if progress==1 else "#fff44f"
             pg.draw.polygon(screen,c,[(x+18*cos(i*math.pi/4),y+18*sin(i*math.pi/4)) for i in range(8)],2)
-            if selected:
-                label("PRIORITY",x,y-32,14,c,True)
+            if selected or e.evade:
+                label("BREAK" if e.evade else "PRIORITY",x,y-32,14,c,True)
             label(f"{int(e.pos.distance_to(g.pos))} m",x,y+38,16,c,True)
             if progress:
                 pg.draw.arc(screen,c,(x-32,y-32,64,64),0,6.283*progress,3)
@@ -539,6 +640,7 @@ def render(g):
         if xy:
             pg.draw.circle(screen,"#ffb84f",xy,int(8*t)+1)
     jet(g.pos,g.yaw,g.pitch,g.bank)
+    effects(g)
     tip = project(gun_tip(g.pos,g.yaw,g.pitch,g.bank))
     root = project(g.pos+forward*2+right*1.55+up*.85)
     pg.draw.line(screen,"#192b42",root,tip,6)
@@ -599,7 +701,7 @@ def render(g):
     label(f"RACK   {g.cool:.1f}" if g.cool else "RACK   READY",1048,588,16)
     label("RAIL    "+rail,1048,616,19,"#99faff")
     label(f"HULL    {g.hp}",1048,652,20)
-    pg.draw.rect(screen,WHITE,(1160,663,g.hp*.79,7))
+    pg.draw.rect(screen,WHITE,(1185,663,g.hp*.58,7))
     for radius in (40,80):
         pg.draw.circle(screen,"#4e969b",(110,606),radius,1)
     pg.draw.polygon(screen,MINT,[(110,598),(105,611),(115,611)])
@@ -609,6 +711,23 @@ def render(g):
         if v.length()>76:
             v.scale_to_length(76)
         pg.draw.circle(screen,RED if e is g.target else WHITE,(110+v.x,606+v.y),5)
+    if g.burn>.4:
+        label("BOOST",375,485,17,"#8eeaff",True)
+    if g.vapor>.28:
+        label("HIGH AOA",640,245,22,"#ffda78",True)
+    rf,rr,_ = axes(g.yaw,0)
+    for m in g.shots:
+        d = m.pos-g.pos
+        v = pg.Vector2(d.dot(rr),-d.dot(rf))/45
+        if v.length()>76:
+            v.scale_to_length(76)
+        center = pg.Vector2(110,606)+v
+        heading = m.direction or rf
+        a = pg.Vector2(heading.dot(rr),-heading.dot(rf))
+        a = a.normalize() if a.length_squared()>.001 else pg.Vector2(0,-1)
+        color = "#ff5039" if m.target is None else "#5cecff"
+        pg.draw.line(screen,color,center-a*11,center,2)
+        pg.draw.polygon(screen,color,[center+a*6,center-a.rotate(45)*6,center-a.rotate(-45)*6])
     incoming = [m for m in g.shots if m.target is None]
     if incoming:
         threat = min(incoming,key=lambda m:m.pos.distance_to(g.pos))
@@ -700,7 +819,7 @@ def main():
             keys[pg.K_f] |= pg.mouse.get_pressed()[2]
             game.update(dt,keys)
             if game.state!="FLY":
-                stop_charge()
+                mixer_action("stop")
         render(game)
         pg.display.flip()
 

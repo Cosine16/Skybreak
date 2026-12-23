@@ -12,7 +12,7 @@ for i in range(60):
 assert len(set(x.target for x in g.shots))==3
 for i in range(150):
     g.update(1/60,keys())
-assert len(g.enemies)==2
+assert len(g.enemies)==3 and any(e.ace and e.recovery>0 for e in g.enemies)
 
 g = m.Mission()
 e = m.Bandit(V(0,750,560),0)
@@ -142,3 +142,31 @@ for fps in (30,60,120):
         if i%fps==0:
             original(sim)
 print("ROLL / EVASION PASS")
+
+for ace in (False,True):
+    g=m.Mission()
+    e=m.Bandit(V(0,750,1800),0,ace=ace)
+    g.enemies=[e]
+    g.target=e
+    g.shots=[m.Missile(g.pos.copy(),e)]
+    for i in range(240):
+        g.update(1/60,keys())
+        if not g.shots:
+            break
+    assert e.recovery>0 and bool(e.hp)==ace
+
+g=m.Mission()
+m1=m.Missile(g.pos+V(0,0,2400),None,direction=V(0,0,-1),speed=480)
+far=m.warning_interval(m1,g.pos,g.motion*g.speed)
+m1.pos.z=360
+assert m.warning_interval(m1,g.pos,g.motion*g.speed)<far
+g.shots=[m1]
+g.update(1/60,keys())
+assert g.warning>0
+g.update(1/60,keys(p.K_f))
+assert not g.warning
+for _ in range(15):
+    g.update(1/60,keys(p.K_c,p.K_w,p.K_LSHIFT))
+assert g.burn>.8 and g.vapor>.5 and g.kick>0
+original(g)
+print("DEFENSE / WARNING / EFFECTS PASS")
