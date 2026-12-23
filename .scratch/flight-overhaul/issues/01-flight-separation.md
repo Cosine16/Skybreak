@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 无窗口运行固定输入序列
-- [ ] 相同输入下绘制与否不改变轨迹
+- [x] 无窗口运行固定输入序列
+- [x] 相同输入下绘制与否不改变轨迹

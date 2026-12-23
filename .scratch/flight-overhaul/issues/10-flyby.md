@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 仅近失弹触发一次呼啸
-- [ ] 轨迹随时间消散且命中不报规避
+- [x] 仅近失弹触发一次呼啸
+- [x] 轨迹随时间消散且命中不报规避

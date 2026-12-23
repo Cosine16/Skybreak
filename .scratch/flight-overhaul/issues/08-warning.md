@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 多弹时按危险程度选主告警
-- [ ] 威胁解除立即停响
+- [x] 多弹时按危险程度选主告警
+- [x] 威胁解除立即停响

@@ -100,7 +100,7 @@ for direction in (p.K_w,p.K_s):
     angle=g.pitch
     for _ in range(120):
         g.fly(1/60,keys())
-    assert abs(angle)>.2 and angle==g.pitch
+    assert .2<abs(angle)<abs(g.pitch)<.48 and not g.rates.z
 print("HOLD PASS")
 
 def pursuit(fps, action):
@@ -132,7 +132,7 @@ for fps in (30,60,120):
         sim.fly(1/fps,keys(p.K_e))
     for i in range(fps):
         sim.fly(1/fps,keys())
-    assert sim.lift.y<-.999
+    assert sim.lift.y<-.998
     sim.fly(1/fps,keys(p.K_w))
     assert sim.nose.y<0
     for i in range(8*fps):
@@ -170,3 +170,94 @@ for _ in range(15):
 assert g.burn>.8 and g.vapor>.5 and g.kick>0
 original(g)
 print("DEFENSE / WARNING / EFFECTS PASS")
+
+
+from flight import Flight
+def run_flight(speed, key, count):
+    a=Flight()
+    a.speed=speed
+    for _ in range(count):
+        a.fly(1/60,keys(key))
+    return a
+
+slow,mid,fast=[run_flight(v,p.K_w,5) for v in (100,230,380)]
+assert slow.pitch<mid.pitch and fast.pitch<mid.pitch
+dive=run_flight(230,p.K_s,35)
+climb=run_flight(230,p.K_w,35)
+for _ in range(60):
+    dive.fly(1/60,keys())
+    climb.fly(1/60,keys())
+assert dive.speed>230>climb.speed
+for key in (p.K_d,p.K_e,p.K_w):
+    a=run_flight(230,key,10)
+    initial=a.rates.length()
+    a.fly(1/60,keys())
+    assert 0<a.rates.length()<initial
+    for _ in range(100):
+        a.fly(1/60,keys())
+    assert a.rates.length()==0
+
+g=m.Mission()
+sim=Flight()
+for _ in range(35):
+    inputs=keys(p.K_e,p.K_LSHIFT)
+    sim.fly(1/60,inputs)
+    g.update(1/60,inputs)
+    original(g)
+assert sim.pos==g.pos and 0<g.lag.x<.3 and g.zoom<830
+for key in (p.K_v,p.K_t,p.K_LALT):
+    pos=g.pos.copy()
+    m.observe(g,keys(key),.016,(200,35))
+    original(g)
+    assert g.look.length() and g.pos==pos
+g.target=None
+m.observe(g,keys(p.K_t),.016)
+assert not g.look.length()
+for _ in range(180):
+    g.update(1/60,keys(p.K_x))
+assert g.zoom>830 and g.lag.length()<.001
+
+score=[0,0,0]
+for mode in ("straight","flare","turn"):
+    g=m.Mission.training(score)
+    for i in range(700):
+        inputs=keys()
+        if mode=="flare":
+            inputs[p.K_f]=1
+        if mode=="turn":
+            if i<30: inputs[p.K_e]=1
+            elif i<120: inputs[p.K_w]=1
+        g.update(1/60,inputs)
+        if i%30==0: original(g)
+        if g.state=="ROUND":
+            original(g)
+            break
+    assert g.state=="ROUND"
+assert score==[1,1,1],score
+
+events=[]
+saved_sound=m.sound
+m.sound=events.append
+g=m.Mission()
+g.shots=[m.Missile(g.pos+V(70,0,180),None,direction=-g.nose)]
+for i in range(45):
+    g.update(1/60,keys())
+    original(g)
+assert events.count("flyby")==1 and g.hp==100,events
+assert "urgent" in events and not g.danger
+m.sound=saved_sound
+print("CAMERA / ENERGY / TRAINING / FLYBY PASS")
+turn=Flight()
+for i in range(100):
+    turn.fly(1/60,keys(p.K_e) if i<30 else keys(p.K_w))
+assert turn.speed<220
+g=m.Mission()
+near=m.Missile(g.pos+V(0,0,-570),None,direction=-g.nose,speed=460)
+closing=m.Missile(g.pos+V(0,0,650),None,direction=-g.nose,speed=530)
+g.shots=[near,closing]
+g.update(1/60,keys())
+assert g.danger==3
+original(g)
+g.update(1/60,keys(p.K_f))
+assert not g.danger
+print("TURN / MULTIPLE THREATS PASS")

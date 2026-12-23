@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 箭头随危险等级改变大小和颜色
-- [ ] 多弹标记随姿态正确更新
+- [x] 箭头随危险等级改变大小和颜色
+- [x] 多弹标记随姿态正确更新
