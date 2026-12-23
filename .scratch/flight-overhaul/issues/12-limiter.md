@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 飞行动能管理
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 普通模式限制迎角
-- [ ] 解除和恢复时速度连续
+- [x] 普通模式限制迎角
+- [x] 解除和恢复时速度连续

@@ -4,7 +4,7 @@
 
 **Blocked by:** 17 敌机行为状态机
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 雷达区分友军和敌机
-- [ ] 友军不会被自动锁定
+- [x] 雷达区分友军和敌机
+- [x] 友军不会被自动锁定

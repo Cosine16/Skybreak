@@ -4,7 +4,7 @@
 
 **Blocked by:** 18 飞行员难度分级
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 任务提示随阶段切换
-- [ ] 完成或失败可以重开
+- [x] 任务提示随阶段切换
+- [x] 完成或失败可以重开

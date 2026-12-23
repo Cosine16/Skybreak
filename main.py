@@ -22,6 +22,10 @@ class Bandit:
     recovery: float = 0
     side: int = 1
     ace: bool = False
+    rank: int = 0
+    mode: str = "PATROL"
+    disengage: float = 0
+    boss: bool = False
 
 
 @dataclass
@@ -34,6 +38,7 @@ class Missile:
     age: float = 0
     blind: float = 0
     passed: bool = False
+    fusion: bool = False
     trail: list = field(default_factory=list)
 
 
@@ -120,7 +125,7 @@ def defend(e, shots, dt):
     if e.recovery:
         return
     for m in shots:
-        if m.target is not e or m.age<.15 or m.direction is None:
+        if m.target is not e or m.age<(.32,.22,.12)[e.rank] or m.direction is None:
             continue
         delta = e.pos-m.pos
         if delta.length() < (680 if e.ace else 900) and m.direction.dot(delta)>0:
@@ -141,6 +146,17 @@ class Mission(Flight):
         self.zoom = 830.
         self.look = pg.Vector2()
         self.danger = 0
+        self.practice = False
+        self.trace = []
+        self.peak = self.load = 0
+        self.fusion_cd = self.heat = self.blast = self.laser = 0
+        self.overheat = False
+        self.radio = ""
+        self.radio_time = 0
+        self.wingman = self.pos+V(-160,35,130)
+        self.support = 7
+        self.tracer = 0
+        self.assists = 0
         self.shots, self.enemies, self.sparks = [], [], []
         self.locks, self.bullets = {}, []
         self.confirm = self.charge = self.reload = self.beam = 0
@@ -160,6 +176,21 @@ class Mission(Flight):
         g.shots = [Missile(g.pos-V(0,0,900),None,direction=g.nose.copy())]
         return g
 
+    @classmethod
+    def aerobatics(cls):
+        g = cls()
+        g.practice = True
+        g.state = "FLY"
+        g.pos.y = 2300
+        g.enemies.clear()
+        g.target = None
+        return g
+
+    def message(self,text):
+        self.radio = text
+        self.radio_time = 3.6
+        sound("radio")
+
     def spawn(self):
         self.wave += 1
         f, r, _ = axes(self.yaw, 0)
@@ -168,7 +199,16 @@ class Mission(Flight):
             p = self.pos + dist*(f*cos(angle)+r*sin(angle))
             p.y = max(400, self.pos.y+sin(angle*3)*350)
             self.enemies.append(Bandit(p, self.yaw+angle+2.45, timer=4+i*1.3,ace=i%3==1))
+            pilot = self.enemies[-1]
+            pilot.rank = 2 if pilot.ace else int(i%3==2)
+            pilot.boss = self.wave==3 and i==0
+            if pilot.boss:
+                pilot.rank, pilot.ace, pilot.hp = 2,True,12
         self.target = self.enemies[0]
+        self.radio = ("","塔台  /  拦截先遣机群，僚机已就位。","塔台  /  第二批增援进入海峡，注意侧翼。","塔台  /  发现王牌「白潮」，击落长机并清场！")[self.wave]
+        self.radio_time = 4
+        if self.wave>1:
+            sound("radio")
 
     def burst(self, p):
         for _ in range(36):
@@ -239,7 +279,68 @@ class Mission(Flight):
             self.bullets.append(Bullet(gun_tip(self.pos,self.yaw,self.pitch,self.bank),f*1100))
             sound("gun")
 
+    def illuminated(self,e):
+        if e is None or self.target is not e or e not in self.enemies:
+            return False
+        d = e.pos-self.pos
+        return d.length()<3400 and d.dot(self.nose)>.94*d.length()
+
+    def explode(self,pt):
+        self.blast_pos = pt.copy()
+        self.blast = .65
+        self.burst(pt)
+        for e in self.enemies[:]:
+            if e.pos.distance_to(pt)<=650:
+                self.hit(e,6)
+
+    def special(self,dt,keys):
+        if keys[pg.K_h] and not self.fusion_cd and self.locks.get(self.target)==1 and self.illuminated(self.target):
+            self.shots.append(Missile(self.pos.copy(),self.target,direction=self.nose.copy(),fusion=True))
+            self.fusion_cd = 14
+            sound("launch")
+        firing = keys[pg.K_l] and not self.overheat
+        if firing:
+            active = min(dt,3-self.heat)
+            self.heat += active
+            self.overheat = self.heat>=3-1e-8
+            if not self.laser:
+                sound("pulse")
+            self.laser = 1
+            ray = self.nose*3700
+            hits = [(contact(self.pos-e.pos,ray,45),e) for e in self.enemies]
+            t,victim = min(hits,key=lambda pair:pair[0],default=(math.inf,None))
+            self.endpoint = self.pos+ray*min(1,t)
+            if t<=1:
+                self.hit(victim,2.1*active)
+        else:
+            self.laser = 0
+            self.heat = max(0,self.heat-.75*dt)
+            if not self.heat:
+                self.overheat = False
+
+    def escort(self,dt):
+        f,r,_ = axes(self.yaw,0)
+        slot = self.pos-r*165+f*140+UP*35
+        self.wingman = self.wingman.lerp(slot,1-math.exp(-2*dt))
+        self.support -= dt
+        if self.enemies and self.support<=0:
+            e = min(self.enemies,key=lambda e:e.pos.distance_to(self.wingman))
+            if e.pos.distance_to(self.wingman)<2600:
+                self.tracer = .17
+                self.support = 6
+                self.assists += 1
+                self.aim = e.pos.copy()
+                self.hit(e,1)
+                if self.radio_time<=0:
+                    self.message("雨燕二号  /  压制射击命中。")
+
     def feedback(self,dt):
+        self.peak = max(self.peak,abs(math.degrees(self.aoa)))
+        self.load += (min(1,abs(self.aoa)/1.8)-self.load)*(1-math.exp(-6*dt))
+        if self.practice:
+            self.trace = [(pt,t) for pt,t in self.trace if self.time-t<12]
+            if not self.trace or self.time-self.trace[-1][1]>=.06:
+                self.trace.append((self.pos.copy(),self.time))
         target = V(self.rates.x*.074,self.rates.y*2.4,max(-1.8,min(1.8,self.rates.z*.85)))
         self.lag = self.lag.lerp(target,1-math.exp(-10*dt))
         focal = 830-max(-90,min(150,self.speed-230))
@@ -257,6 +358,8 @@ class Mission(Flight):
 
     def update(self, dt, keys):
         self.time += dt
+        for name in ("fusion_cd","blast","radio_time","tracer"):
+            setattr(self,name,max(0,getattr(self,name)-dt))
         for name in ("evaded", "confirm", "cool", "flare", "gun", "flash"):
             setattr(self, name, max(0, getattr(self, name)-dt))
         before = self.pos.copy()
@@ -272,22 +375,36 @@ class Mission(Flight):
             dist = delta.length()
             angle = math.atan2(delta.x, delta.z)-e.yaw
             defend(e,self.shots,dt)
+            e.disengage = max(0,e.disengage-dt)
+            if dist<420 and e.mode=="ATTACK":
+                e.disengage = 2.3
+            e.mode = ("BREAK" if e.evade else "EXTEND" if e.disengage else
+                      "PATROL" if dist>4900 else "ATTACK" if dist<3000 else "INTERCEPT")
             if e.evade:
                 e.yaw += e.side*dt*(2.7 if e.ace else 1.35)
             else:
-                e.yaw += max(-.46, min(.46, math.atan2(sin(angle), cos(angle))))*dt
+                rate = (.46,.59,.73)[e.rank]
+                if e.mode=="PATROL":
+                    e.yaw += .1*dt
+                    if dist>5300:
+                        e.mode="INTERCEPT"
+                if e.mode not in ("EXTEND","PATROL"):
+                    e.yaw += max(-rate,min(rate,math.atan2(sin(angle),cos(angle))))*dt
             e.pos += axes(e.yaw, 0)[0]*dt*((310 if e.ace else 212) if e.evade else 172)
             e.pos.y += (delta.y*.16+32*sin(self.time+e.timer*.3))*dt
             e.timer -= dt
             if e.evade:
                 e.pos.y = max(140,e.pos.y+dt*e.side*(150 if e.ace else 52))
-            if not e.evade and e.timer <= 0 and 800 < dist < 3000 and axes(e.yaw,0)[0].dot(delta)>.78*dist:
+            if e.mode=="ATTACK" and e.timer <= 0 and 800 < dist < 3000 and axes(e.yaw,0)[0].dot(delta)>.78*dist:
                 self.shots.append(Missile(e.pos.copy(), None, direction=axes(e.yaw,0)[0]))
-                e.timer = 13-self.wave
+                e.timer = 13-self.wave-e.rank
 
         if self.target is None and self.enemies:
             self.target = max(self.enemies, key=lambda e: f.dot((e.pos-self.pos).normalize()))
         self.weapons(dt, keys, f, r, previous)
+        self.special(dt,keys)
+        if not self.drill and not self.practice:
+            self.escort(dt)
         if keys[pg.K_f] and not self.flare and any(m.target is None for m in self.shots):
             self.flare = 5
             self.shots = [m for m in self.shots if m.target]
@@ -297,6 +414,11 @@ class Mission(Flight):
                     self.sparks.append([self.pos+r*side*5-f*4,v,.52])
         for m in self.shots[:]:
             hostile = m.target is None
+            if m.fusion and not self.illuminated(m.target):
+                self.shots.remove(m)
+                self.explode(m.pos)
+                self.message("火控  /  照射中断，聚变弹自爆。")
+                continue
             if not hostile and m.target not in self.enemies:
                 self.shots.remove(m)
                 continue
@@ -312,7 +434,9 @@ class Mission(Flight):
             if result=="flight":
                 continue
             self.shots.remove(m)
-            if result=="miss":
+            if m.fusion:
+                self.explode(m.target.pos if result=="hit" else m.pos)
+            elif result=="miss":
                 if hostile:
                     self.evaded = 1.2
             elif hostile:
@@ -347,9 +471,10 @@ class Mission(Flight):
                 self.state = "ROUND"
         elif self.hp <= 0:
             self.state = "LOST"
-        elif not self.enemies:
+        elif not self.enemies and not self.practice:
             if self.wave == 3:
                 self.state = "CLEAR"
+                self.message("塔台  /  海峡安全，全队返航。")
             else:
                 self.spawn()
 
@@ -380,7 +505,7 @@ def init_audio():
     if not pg.mixer.get_init():
         return
     pg.mixer.set_num_channels(24)
-    pg.mixer.set_reserved(4)
+    pg.mixer.set_reserved(7)
     rng = random.Random(7)
     for name,duration in [("charge",1),("rail",1.25)]:
         samples = array.array("h")
@@ -398,7 +523,7 @@ def init_audio():
                     wave += 1.6*sin(560*t)*math.exp(-18*(t-.075))
             samples.append(int(29000*math.tanh(.45*wave)))
         sounds[name] = pg.mixer.Sound(buffer=samples)
-    for name, hz, duration in [("launch",650,.42),("boom",60,.55),("gun",120,.09),("alert",960,.085),("closing",1210,.11),("urgent",1460,.098),("flyby",870,.38),("rush",105,.58)]:
+    for name, hz, duration in [("launch",650,.42),("boom",60,.55),("gun",120,.09),("alert",960,.085),("closing",1210,.11),("urgent",1460,.098),("flyby",870,.38),("rush",105,.58),("radio",680,.15),("pulse",1570,.24)]:
         samples = array.array("h")
         n = int(duration*44100)
         for i in range(n):
@@ -413,6 +538,59 @@ def init_audio():
                 wave += rng.uniform(-.9,.9)
             samples.append(int(5500*wave*(1-i/n)))
         sounds[name] = pg.mixer.Sound(buffer=samples)
+
+
+def make_score():
+    # 四段原创合成乐句。每个阶段共享节拍，末尾包络归零。
+    import array
+    if not pg.mixer.get_init():
+        return
+    for phase,notes in enumerate(((0,7,3,10,0,7,5,3),(0,3,7,12,10,7,5,3),
+                                  (0,12,7,3,0,10,7,1),(0,4,7,12,16,19,24,19)),1):
+        part = array.array("h")
+        n = 11025 if phase!=3 else 8820
+        for j,note in enumerate(notes):
+            hz = 110*2**(note/12)
+            for i in range(n):
+                t = i/44100
+                env = min(1,i/220,(n-i)/600)
+                pad = sin(math.tau*hz*t)+.4*sin(math.tau*2.002*hz*t)
+                bass = sin(math.tau*55*t)*math.exp(-6*t)
+                drum = sin(math.tau*(55*t+2*(1-math.exp(-40*t))))*math.exp(-22*t)
+                part.append(int(env*(2350*pad+2600*bass+(3200*drum if j%2==0 else 0))))
+        sounds[phase] = pg.mixer.Sound(buffer=part)
+
+
+def soundtrack(g):
+    if 1 not in sounds:
+        return
+    music = pg.mixer.Channel(4)
+    if g.state=="CLEAR":
+        music.set_volume(.45)
+        music.play(sounds[4])
+        sound("radio")
+        return
+    if g.state!="FLY":
+        return
+    if not g.drill and not g.practice and music.get_sound() is not sounds[g.wave]:
+        music.play(sounds[g.wave],loops=-1)
+        if g.wave==1:
+            sound("radio")
+    music.set_volume(.11 if g.danger else .45)
+    wind = pg.mixer.Channel(5)
+    if g.load>.12:
+        if not wind.get_busy():
+            wind.play(sounds["rush"],loops=-1)
+        wind.set_volume(g.load*.55)
+    else:
+        wind.stop()
+    laser = pg.mixer.Channel(6)
+    if g.laser:
+        if not laser.get_busy():
+            laser.play(sounds["pulse"],loops=-1)
+        laser.set_volume(.35)
+    else:
+        laser.stop()
 
 
 def label(msg, x, y, size=20, color=WHITE, center=False):
@@ -567,8 +745,8 @@ def render(g):
         forward = forward.rotate_rad(g.look.x,up).rotate_rad(-g.look.y,right)
     right = right.rotate_rad(g.lag.x,forward)
     up = forward.cross(right)
-    shake = g.kick*.18
-    camera = (g.pos-forward*(32+4*g.burn+7*g.vapor)
+    shake = g.kick*.18+g.load*.09
+    camera = (g.pos-forward*(32+4*g.burn+7*g.vapor+12*g.load)
               +up*(7+2*g.vapor+g.lag.z+shake*sin(81*g.time))+right*(g.lag.y+shake*sin(107*g.time)))
     # 世界竖直方向投影到相机平面，按高度带绘制倾斜地平线。
     screen.fill("#195479")
@@ -605,6 +783,13 @@ def render(g):
         p = project(V(g.pos.x+(x-g.pos.x)%10000-5000,0,g.pos.z+(z-g.pos.z)%10000-5000))
         if p and 0<p[0]<W and 0<p[1]<H:
             pg.draw.line(screen,"#4686a0",p,(p[0]+14*cos(view_bank),p[1]-14*sin(view_bank)))
+    if not g.practice and not g.drill:
+        buddy = project(g.wingman)
+        if buddy:
+            jet(g.wingman,g.yaw,0,0,True)
+            label("FRIEND  02",buddy[0],buddy[1]-24,15,MINT,True)
+            if g.tracer and project(g.aim):
+                pg.draw.line(screen,MINT,buddy,project(g.aim),2)
     for e in g.enemies:
         p = project(e.pos)
         if p and 35<p[0]<1245 and 45<p[1]<675:
@@ -612,11 +797,14 @@ def render(g):
             x,y = p
             selected = e is g.target
             progress = g.locks.get(e,0)
-            c = "#ff933a" if progress==1 else "#fff44f"
+            lit = any(m.fusion and m.target is e for m in g.shots)
+            c = "#ffabfa" if lit else "#ff933a" if progress==1 else "#fff44f"
+            if lit:
+                pg.draw.circle(screen,c,(x,y),27,2)
             pg.draw.polygon(screen,c,[(x+18*cos(i*math.pi/4),y+18*sin(i*math.pi/4)) for i in range(8)],2)
-            if selected or e.evade:
-                label("BREAK" if e.evade else "PRIORITY",x,y-32,14,c,True)
-            label(f"{int(e.pos.distance_to(g.pos))} m",x,y+38,16,c,True)
+            rank = "白潮" if e.boss else ("STD","ELITE","ACE")[e.rank]
+            label(rank+("  "+e.mode if selected or e.evade else ""),x,y-45,14,c,True)
+            label(f"{int(e.pos.distance_to(g.pos))} m",x,y+46,16,c,True)
             if progress:
                 pg.draw.arc(screen,c,(x-32,y-32,64,64),0,6.283*progress,3)
         elif e is g.target:
@@ -648,6 +836,19 @@ def render(g):
         if a and z:
             pg.draw.line(screen,"#ffb448",a,z,3)
             pg.draw.circle(screen,"#fffad2",a,3)
+    if g.laser and not viewing:
+        end = project(g.endpoint)
+        start = project(g.pos+g.nose*10)
+        if start and end:
+            for width,color in [(11,"#c92152"),(6,"#ff613c"),(2,"#fffacd")]:
+                pg.draw.line(screen,color,start,end,width)
+            pg.draw.circle(screen,"#ffbd77",end,6)
+    if g.blast:
+        center = project(g.blast_pos)
+        if center:
+            size = min(1700,int(F*650*(1-g.blast/.65)/max(10,(g.blast_pos-camera).dot(forward))))
+            pg.draw.circle(screen,"#ffbe69",center,size,4)
+            pg.draw.circle(screen,"#fff7cf",center,int(size*.76),2)
     if g.beam and not viewing:
         a,z = map(project,g.ray)
         if not a:
@@ -672,7 +873,7 @@ def render(g):
         x = 640+int((i-heading%1)*13)
         pg.draw.line(screen,WHITE,(x,64),(x,51 if (int(heading)+i)%5==0 else 58),2)
     label(f"[ {int(heading):03} ]",640,83,21,WHITE,True)
-    if not g.drill:
+    if not g.drill and not g.practice:
         label(f"WAVE  0{g.wave}    /    HOSTILES  {len(g.enemies)}",30,26,17)
     for x,title,value in [(375,"SPD",int(g.speed*3.6)),(905,"ALT",int(g.pos.y))]:
         label(title,x,395,18,WHITE,True)
@@ -751,6 +952,30 @@ def render(g):
         label("低空警告   W 拉起",640,175,26,RED,True)
     if g.flash:
         pg.draw.rect(screen,RED,screen.get_rect(),12)
+    if g.practice:
+        label(f"F3 重置    峰值迎角 {g.peak:.1f}°    高度 {g.pos.y:.0f} m",640,24,18,WHITE,True)
+        label("航迹  /  最近 12 秒",1140,255,16,WHITE,True)
+        for pt,t in g.trace:
+            dx,dz = pt.x-g.pos.x,pt.z-g.pos.z
+            x = 1140+int((dx+dz)*.04)
+            y = 340+int((g.pos.y-pt.y)*.05+(dx-dz)*.014)
+            if 1010<x<1270 and 270<y<425:
+                pg.draw.circle(screen,MINT,(x,y),2)
+        pg.draw.circle(screen,WHITE,(1140,340),4)
+    elif not g.drill:
+        d = g.wingman-g.pos
+        pg.draw.circle(screen,MINT,(110+d.dot(rr)/45,606-d.dot(rf)/45),4)
+        if g.radio_time:
+            label(g.radio,640,182,19,MINT,True)
+        boss = next((e for e in g.enemies if e.boss),None)
+        if boss:
+            label(f"白潮    {max(0,boss.hp):.1f} / 12",1100,35,19,RED,True)
+    active = any(m.fusion for m in g.shots)
+    status = "保持照射" if active else f"{g.fusion_cd:.1f}" if g.fusion_cd else "LOCK" if g.locks.get(g.target)==1 else "搜索"
+    label("H   FUSION   "+status,1030,452,16,"#ffda8f")
+    label("L   LASER    "+("冷却" if g.overheat else f"{g.heat/3:.0%}"),1030,480,16,RED if g.overheat else WHITE)
+    if active:
+        label("保持照射 · 不要切换目标",640,275,17,"#ffe884",True)
     if g.drill:
         label("规避训练    F2 再试    F1 主菜单",640,28,18,WHITE,True)
         label(f"机动 {g.score[0]}     干扰弹 {g.score[1]}     中弹或坠毁 {g.score[2]}",640,665,20,WHITE,True)
@@ -766,11 +991,15 @@ def render(g):
         title = {"READY":"裂空行动","PAUSE":"暂停","CLEAR":"海峡安全","LOST":"任务失败"}[g.state]
         label("S K Y B R E A K    /    01    +    海峡拦截",640,120,20,MINT,True)
         label(title,640,205,68,WHITE,True)
-        label("击落三批共 21 架敌机，保护海峡" if g.state=="READY" else f"任务用时  {g.time:.1f} 秒",640,289,24,WHITE,True)
+        summary = "击落三批共 21 架敌机，保护海峡" if g.state=="READY" else f"任务用时  {g.time:.1f} 秒"
+        if g.state=="CLEAR":
+            summary = f"塔台  /  海峡安全，全队返航。  {g.time:.1f} 秒   僚机支援 {g.assists} 次"
+        label(summary,640,289,22,WHITE,True)
         label("A/D  方向舵     Q/E  滚转     W/S  俯仰      Shift / B  加速      X  减速",640,375,21,WHITE,True)
         label("Tab  切换目标      空格  三锁齐射      J  机炮      K  电磁炮      F  干扰弹",640,418,21,WHITE,True)
         label("按住 C 解除迎角限制   /   K 蓄力 1 秒   /   右键也可放干扰弹",640,465,19,MINT,True)
         label("V  后视      T  观察目标      左 Alt + 鼠标  自由观察",640,503,17,WHITE,True)
+        label("H  聚变弹     L  持续激光     F3  特技训练",640,333,18,MINT,True)
         pg.draw.rect(screen,MINT,(502,545,276,58),border_radius=5)
         label("ENTER   "+("继续" if g.state=="PAUSE" else "开始任务"),640,574,24,"#09263a",True)
         label("F2  规避训练      P  暂停      R  重开      Esc  退出",640,650,17,WHITE,True)
@@ -782,10 +1011,11 @@ def main():
     pg.init()
     screen = pg.display.set_mode((W,H),pg.SCALED)
     smoke = pg.Surface((W,H),pg.SRCALPHA)
-    pg.display.set_caption("SKYBREAK  /  裂空行动")
+    pg.display.set_caption("SKYBREAK  /  裂空行动  v0.9")
     fonts, sounds = {}, {}
     fontpath = pg.font.match_font("microsoftyahei,simhei,simsun,notosanscjksc")
     init_audio()
+    make_score()
     sky = pg.Surface((W,1200))
     for y in range(1200):
         pg.draw.line(sky,pg.Color("#12498c").lerp("#d3edf0",(y/1200)**3),(0,y),(W,y))
@@ -815,6 +1045,10 @@ def main():
             k = event.key
             if k == pg.K_ESCAPE:
                 return
+            if k==pg.K_F3 or (game.practice and k==pg.K_r):
+                mixer_action("stop")
+                game = Mission.aerobatics()
+                continue
             if k in (pg.K_F1,pg.K_F2) or (game.drill and k==pg.K_r):
                 mixer_action("stop")
                 game = Mission() if k==pg.K_F1 else Mission.training(game.score if game.drill else None)
@@ -834,7 +1068,7 @@ def main():
             from collections import defaultdict
             pressed = pg.key.get_pressed()
             keys = defaultdict(int)
-            for name in ("a","d","q","e","t","v","LALT","w","s","LEFT","RIGHT","UP","DOWN","LSHIFT","RSHIFT","b","c","j","k","x","f","SPACE"):
+            for name in ("a","d","q","e","t","v","LALT","w","s","LEFT","RIGHT","UP","DOWN","LSHIFT","RSHIFT","b","c","j","k","h","l","x","f","SPACE"):
                 key = getattr(pg,"K_"+name)
                 keys[key] = pressed[key] or key in taps
             keys[pg.K_f] |= pg.mouse.get_pressed()[2]
@@ -842,6 +1076,7 @@ def main():
             observe(game,keys,dt,mouse_delta)
             if game.state!="FLY":
                 mixer_action("stop")
+            soundtrack(game)
         render(game)
         pg.display.flip()
 

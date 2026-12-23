@@ -261,3 +261,89 @@ original(g)
 g.update(1/60,keys(p.K_f))
 assert not g.danger
 print("TURN / MULTIPLE THREATS PASS")
+
+for fps in (30,60,120):
+    g=m.Mission.aerobatics()
+    for i in range(fps):
+        g.update(1/fps,keys(p.K_c,p.K_w))
+        if i%10==0:original(g)
+    print("PEAK",fps,g.peak)
+    assert g.peak>90 and g.stalled and g.trace
+    for i in range(fps*4):
+        g.update(1/fps,keys(p.K_LSHIFT))
+    assert not g.stalled and g.load<.1
+    g.update(1/fps,keys(p.K_j,p.K_d))
+    assert g.bullets and g.rates.y>0
+
+g=m.Mission()
+g.state="FLY"
+for i in range(60):
+    g.update(1/60,keys(p.K_h))
+assert any(s.fusion for s in g.shots)
+g.target=g.enemies[1]
+g.update(1/60,keys())
+assert g.blast and not any(s.fusion for s in g.shots)
+original(g)
+g=m.Mission()
+g.state="FLY"
+for i in range(220):
+    g.update(1/60,keys(p.K_h))
+    if g.blast:break
+assert g.blast and len(g.enemies)<5
+print("FUSION",len(g.enemies))
+g=m.Mission()
+g.enemies=[m.Bandit(g.pos+g.nose*x,0) for x in (500,900,1600)]
+g.explode(g.enemies[0].pos)
+assert len(g.enemies)==1
+for _ in range(60): g.special(1/60,keys(p.K_l))
+assert .8<g.enemies[0].hp<1
+for _ in range(130): g.special(1/60,keys(p.K_l))
+assert g.overheat and not g.laser and not g.enemies
+for _ in range(250): g.special(1/60,keys())
+assert not g.overheat
+
+g=m.Mission()
+g.state="FLY"
+g.support=0
+g.update(.016,keys())
+assert g.assists==1 and all(e in g.enemies for e in g.locks)
+for wave in range(1,4):
+    m.soundtrack(g)
+    assert p.mixer.Channel(4).get_sound() is m.sounds[wave]
+    original(g)
+    if wave==3:
+        boss=next(e for e in g.enemies if e.boss)
+        g.hit(boss,6)
+        assert boss.hp==6
+    for e in g.enemies[:]:g.hit(e,12)
+    g.update(.016,keys())
+assert g.state=="CLEAR"
+m.soundtrack(g)
+original(g)
+assert p.mixer.Channel(4).get_sound() is m.sounds[4]
+print("V0.9 PASS")
+
+g=m.Mission()
+e=g.enemies[0]
+for distance,mode in [(5000,"PATROL"),(3500,"INTERCEPT"),(1200,"ATTACK"),(300,"EXTEND")]:
+    e.pos=g.pos+V(0,0,distance)
+    g.update(.016,keys())
+    assert e.mode==mode
+e.disengage=.001
+e.pos=g.pos+V(0,0,1350)
+g.update(.016,keys())
+assert e.mode=="ATTACK"
+e.evade=.2
+g.update(.016,keys())
+assert e.mode=="BREAK"
+e.evade=0
+g.update(.016,keys())
+assert e.mode=="ATTACK"
+for age,expected in ((.13,[False,False,True]),(.25,[False,True,True]),(.34,[True]*3)):
+    states=[]
+    for rank in range(3):
+        e=m.Bandit(V(0,0,500),0,rank=rank)
+        m.defend(e,[m.Missile(V(),e,direction=V(0,0,1),age=age)],.01)
+        states.append(bool(e.evade))
+    assert states==expected
+print("AI CYCLE PASS")

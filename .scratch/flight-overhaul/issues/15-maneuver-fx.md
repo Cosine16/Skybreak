@@ -4,7 +4,7 @@
 
 **Blocked by:** 13 过失速姿态与恢复
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 凝雾与音量随负荷变化
-- [ ] 恢复后反馈消退
+- [x] 凝雾与音量随负荷变化
+- [x] 恢复后反馈消退

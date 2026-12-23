@@ -71,7 +71,7 @@ class Flight:
                 f = rotate_toward(f,V(0,-1,0),dt*1.6)
         else:
             f = f.rotate_rad(-delta.z,r)
-            cap = math.radians(58 if self.override else 14)
+            cap = math.radians(118 if self.override else 14)
             error = math.acos(max(-1,min(1,f.dot(self.motion))))
             if error>cap:
                 f = rotate_toward(f,self.motion,min(error-cap,dt*5))
@@ -80,7 +80,7 @@ class Flight:
         self.wing = self.lift.cross(self.nose).normalize()
         # 速度方向滞后于机头，失速后下沉。松杆不自动滚平。
         desired = (f-UP*.55).normalize() if self.stalled else f
-        response = 1.15 if self.override and not self.stalled else 5
+        response = .48 if self.override and not self.stalled else 5
         self.motion = self.motion.lerp(desired,1-math.exp(-response*dt)).normalize()
         self.aoa = math.atan2(-self.motion.dot(self.lift),self.motion.dot(f))
         yaw = math.atan2(f.x,f.z)
@@ -88,7 +88,7 @@ class Flight:
         self.pitch = math.asin(max(-1,min(1,f.y)))
         _,level,vertical = axes(self.yaw,self.pitch)
         self.bank = math.atan2(-self.wing.dot(vertical),self.wing.dot(level))
-        drag = 210*sin(self.aoa)**2+14*abs(self.rates.y)+18*min(1,abs(self.rates.z))**2
+        drag = 165*sin(self.aoa)**2+14*abs(self.rates.y)+18*min(1,abs(self.rates.z))**2
         cruise = 230+150*boost-110*keys[pg.K_x]
         self.speed = max(52,self.speed+dt*((cruise-self.speed)*.95-drag-62*self.motion.y))
         if self.stalled:
@@ -99,7 +99,7 @@ class Flight:
         else:
             unsafe = abs(self.aoa)>.48 or (self.override and self.speed<145 and abs(pull))
             self.stress = max(0,self.stress+dt*(1 if unsafe else -2))
-            if self.stress>.32:
+            if self.stress>.57:
                 self.stall_time = 0
                 self.stalled = True
         self.pos += self.motion*self.speed*dt
