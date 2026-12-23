@@ -102,3 +102,43 @@ for direction in (p.K_w,p.K_s):
         g.fly(1/60,keys())
     assert abs(angle)>.2 and angle==g.pitch
 print("HOLD PASS")
+
+def pursuit(fps, action):
+    sim=m.Mission()
+    shot=m.Missile(sim.pos-V(0,0,900),None)
+    for i in range(fps*11):
+        inputs=keys()
+        if action=="break":
+            if i<fps//2:
+                inputs[p.K_e]=1
+            elif i<fps*2:
+                inputs[p.K_w]=1
+        if action=="boost":
+            inputs[p.K_LSHIFT]=1
+        old=sim.pos.copy()
+        sim.fly(1/fps,inputs)
+        result=m.guide(shot,old,sim.pos,1/fps)
+        if result!="flight":
+            return result,shot.speed
+
+
+for fps in (30,60,120):
+    assert pursuit(fps,"straight")[0]=="hit"
+    result,speed=pursuit(fps,"break")
+    assert result=="miss" and speed<400
+    assert pursuit(fps,"boost")[0]=="miss"
+    sim=m.Mission()
+    for i in range(fps):
+        sim.fly(1/fps,keys(p.K_e))
+    for i in range(fps):
+        sim.fly(1/fps,keys())
+    assert sim.lift.y<-.999
+    sim.fly(1/fps,keys(p.K_w))
+    assert sim.nose.y<0
+    for i in range(8*fps):
+        sim.fly(1/fps,keys(p.K_w))
+        assert abs(sim.nose.dot(sim.wing))<1e-6
+        assert abs(sim.lift.length()-1)<1e-6
+        if i%fps==0:
+            original(sim)
+print("ROLL / EVASION PASS")

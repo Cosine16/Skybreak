@@ -29,7 +29,11 @@ class Bandit:
 class Missile:
     pos: V
     target: Bandit | None
-    life: float = 8
+    life: float = 10
+    direction: V | None = None
+    speed: float = 0
+    age: float = 0
+    blind: float = 0
     trail: list = field(default_factory=list)
 
 
@@ -75,12 +79,59 @@ def steer(keys):
     return horizontal, vertical, boost
 
 
+def rotate_toward(start, goal, limit):
+    axis = start.cross(goal)
+    angle = math.atan2(axis.length(),start.dot(goal))
+    if angle <= limit:
+        return goal.copy()
+    if axis.length_squared()<1e-12:
+        axis = start.cross(UP if abs(start.y)<.9 else V(1,0,0))
+    return start.rotate_rad(limit, axis.normalize())
+
+
+def guide(m, start, end, dt):
+    # 助推段结束后仅靠惯性滑行，转弯消耗额外速度。
+    hostile = m.target is None
+    delta = start-m.pos
+    if delta.length_squared()<1:
+        return "hit"
+    sight = delta.normalize()
+    if m.direction is None:
+        m.direction = sight.copy()
+    if not m.speed:
+        m.speed = 410 if hostile else 830
+    m.age += dt
+    m.life -= dt
+    m.blind = m.blind+dt if m.direction.dot(sight)<.32 else 0
+    prediction = delta+(end-start)/dt*min(.7,delta.length()/m.speed)*.65
+    limit = (205 if hostile else 780)/max(250,m.speed)
+    if m.blind==0 and prediction.length_squared()>.01:
+        new = rotate_toward(m.direction,prediction.normalize(),limit*dt)
+        load = (new-m.direction).length()/(limit*dt)
+        m.direction = new
+    else:
+        load = 0
+    thrust = (96 if hostile else 125) if m.age<1.65 else 0
+    m.speed += (thrust-21-85*load**2)*dt
+    step = m.direction*m.speed*dt
+    if contact(m.pos-start,step-(end-start),14 if hostile else 24)<=1:
+        return "hit"
+    m.trail = m.trail[-9:]+[m.pos.copy()]
+    m.pos += step
+    if m.blind>.32 or m.life<=0 or m.speed<185 or m.pos.y<0:
+        return "miss"
+    return "flight"
+
+
 class Mission:
     def __init__(self):
         self.pos = V(0, 750, 0)
         self.yaw = self.pitch = self.bank = self.cool = 0
         self.time = self.flare = self.flash = self.gun = 0
-        self.track = self.aoa = self.stress = self.stall_time = 0.
+        self.nose,self.wing,self.lift = axes(0,0)
+        self.motion = self.nose.copy()
+        self.evaded = 0
+        self.aoa = self.stress = self.stall_time = 0.
         self.stalled = self.override = False
         self.speed, self.hp, self.wave = 230, 100, 0
         self.shots, self.enemies, self.sparks = [], [], []
@@ -126,7 +177,7 @@ class Mission:
         ready = [e for e,l in self.locks.items() if l==1]
         if keys[pg.K_SPACE] and ready and not self.cool:
             for i,e in enumerate(ready):
-                self.shots.append(Missile(self.pos+r*(i-1)*6,e))
+                self.shots.append(Missile(self.pos+r*(i-1)*6,e,direction=f.copy()))
                 self.locks.pop(e)
             self.cool = 5
             sound("launch")
@@ -169,49 +220,61 @@ class Mission:
             sound("gun")
 
     def fly(self, dt, keys):
-        # pitch 是机头仰角，track 是速度矢量的爬升角。
-        turn, climb, boost = steer(keys)
+        rudder, pull, boost = steer(keys)
+        roll = int(keys[pg.K_e])-int(keys[pg.K_q])
         self.override = bool(keys[pg.K_c])
-        self.bank += (turn*.95-self.bank)*dt*5
-        rate = .55 if self.stalled else 2.15 if self.override else 1.12
-        self.yaw += self.bank*dt*rate
-        limit = math.radians(58 if self.override else 14)
+        # 机体坐标系逐轴旋转，跨过垂直姿态时也不依赖欧拉角积分。
+        f,r,u = self.nose,self.wing,self.lift
+        control = .42 if self.stalled else 1
+        r = r.rotate_rad(-roll*math.pi*dt*control,f)
+        u = f.cross(r)
+        f = f.rotate_rad(rudder*.58*dt*control,u)
+        r = u.cross(f).normalize()
         if self.stalled:
-            self.pitch += (-.34+.16*climb-self.pitch)*dt*2.6
+            if f.y>-.63:
+                f = rotate_toward(f,V(0,-1,0),dt*1.6)
         else:
-            rate = 4.6 if self.override else 1.12
-            self.pitch = max(-1.18,min(1.18,self.pitch+climb*rate*dt))
-        # 恢复限制器时逐渐收敛，避免镜头跳变
-        error = self.pitch-self.track
-        excess = max(0,abs(error)-limit)
-        self.pitch -= math.copysign(min(excess,dt*4),error)
-        if self.stalled:
-            self.track += (-.55-self.track)*dt*1.8
-        else:
-            self.track += (self.pitch-self.track)*dt*(1.15 if self.override else 5)
-        self.aoa = self.pitch-self.track
-        drag = 235*sin(self.aoa)**2 + (98*abs(self.bank) if self.override else 0)
+            f = f.rotate_rad(-pull*(4.6 if self.override else 1.12)*dt,r)
+            cap = math.radians(58 if self.override else 14)
+            error = math.acos(max(-1,min(1,f.dot(self.motion))))
+            if error>cap:
+                f = rotate_toward(f,self.motion,min(error-cap,dt*5))
+        self.nose = f.normalize()
+        self.lift = f.cross(r).normalize()
+        self.wing = self.lift.cross(self.nose).normalize()
+        # 速度方向滞后于机头，失速后下沉。松杆不自动滚平。
+        desired = (f-UP*.55).normalize() if self.stalled else f
+        response = 1.15 if self.override and not self.stalled else 5
+        self.motion = self.motion.lerp(desired,1-math.exp(-response*dt)).normalize()
+        self.aoa = math.atan2(-self.motion.dot(self.lift),self.motion.dot(f))
+        yaw = math.atan2(f.x,f.z)
+        self.yaw = yaw if abs(f.y)<.999999 else self.yaw
+        self.pitch = math.asin(max(-1,min(1,f.y)))
+        _,level,vertical = axes(self.yaw,self.pitch)
+        self.bank = math.atan2(-self.wing.dot(vertical),self.wing.dot(level))
+        drag = 235*sin(self.aoa)**2+12*abs(rudder)+5*abs(roll)
         cruise = 230+150*boost-110*keys[pg.K_x]
-        self.speed = max(52,self.speed+dt*((cruise-self.speed)*.95-drag-32*sin(self.track)))
+        self.speed = max(52,self.speed+dt*((cruise-self.speed)*.95-drag-32*self.motion.y))
         if self.stalled:
             self.stall_time += dt
-            if self.stall_time>.85 and not self.override and climb<=0 and self.speed>155 and abs(self.aoa)<.25:
+            if self.stall_time>.85 and not self.override and pull<=0 and self.speed>155 and abs(self.aoa)<.25:
                 self.stalled = False
                 self.stress = 0
         else:
-            unsafe = abs(self.aoa)>.48 or (self.override and self.speed<145 and abs(self.bank)>.55)
+            unsafe = abs(self.aoa)>.48 or (self.override and self.speed<145 and abs(pull))
             self.stress = max(0,self.stress+dt*(1 if unsafe else -2))
             if self.stress>.32:
                 self.stall_time = 0
                 self.stalled = True
-        self.pos += axes(self.yaw,self.track)[0]*self.speed*dt
+        self.pos += self.motion*self.speed*dt
 
     def update(self, dt, keys):
         self.time += dt
-        for name in ("confirm", "cool", "flare", "gun", "flash"):
+        for name in ("evaded", "confirm", "cool", "flare", "gun", "flash"):
             setattr(self, name, max(0, getattr(self, name)-dt))
+        before = self.pos.copy()
         self.fly(dt, keys)
-        f, r, u = axes(self.yaw, self.pitch)
+        f,r,u = self.nose,self.wing,self.lift
         self.pos.y = min(4500, self.pos.y)
         if self.pos.y <= 30:
             self.hp = 0
@@ -224,8 +287,8 @@ class Mission:
             e.pos += axes(e.yaw, 0)[0]*172*dt
             e.pos.y += (delta.y*.16+32*sin(self.time+e.timer*.3))*dt
             e.timer -= dt
-            if e.timer <= 0 and 800 < dist < 3000:
-                self.shots.append(Missile(e.pos.copy(), None))
+            if e.timer <= 0 and 800 < dist < 3000 and axes(e.yaw,0)[0].dot(delta)>.78*dist:
+                self.shots.append(Missile(e.pos.copy(), None, direction=axes(e.yaw,0)[0]))
                 e.timer = 13-self.wave
                 sound("alert")
         if self.target is None and self.enemies:
@@ -240,23 +303,23 @@ class Mission:
                     self.sparks.append([self.pos+r*side*5-f*4,v,.52])
         for m in self.shots[:]:
             hostile = m.target is None
-            dest = self.pos if hostile else m.target.pos
-            d = dest-m.pos
-            step = (480 if hostile else 950)*dt
-            m.life -= dt
-            if m.life <= 0 or (not hostile and m.target not in self.enemies):
+            if not hostile and m.target not in self.enemies:
                 self.shots.remove(m)
-            elif d.length() <= step+12:
-                self.shots.remove(m)
+                continue
+            result = guide(m,before if hostile else previous[m.target],
+                           self.pos if hostile else m.target.pos,dt)
+            if result=="flight":
+                continue
+            self.shots.remove(m)
+            if result=="miss":
                 if hostile:
-                    self.hp = max(0, self.hp-20)
-                    self.flash = .35
-                    sound("boom")
-                else:
-                    self.hit(m.target, 3)
+                    self.evaded = 1.2
+            elif hostile:
+                self.hp = max(0,self.hp-20)
+                self.flash = .35
+                sound("boom")
             else:
-                m.trail = m.trail[-9:]+[m.pos.copy()]
-                m.pos += d.normalize()*step
+                self.hit(m.target,3)
         for s in self.sparks:
             s[0] += s[1]*dt
             s[2] -= dt
@@ -372,7 +435,7 @@ def jet(pos, yaw, pitch, bank, enemy=False):
 
 
 def draw_missile(m,player):
-    d = (m.target.pos if m.target else player)-m.pos
+    d = m.direction or (m.target.pos if m.target else player)-m.pos
     if d.length_squared()<.01:
         return
     f = d.normalize()
@@ -414,11 +477,26 @@ def project(p):
 
 def render(g):
     global camera, forward, right, up
-    forward,right,up = axes(g.yaw,g.pitch)
+    forward,right,up = g.nose,g.wing,g.lift
     camera = g.pos-forward*32+up*7
-    horizon = int(360+F*math.tan(g.pitch))
-    screen.fill("#12498c" if horizon>1200 else "#195479")
-    screen.blit(sky,(0,min(0,horizon-1200)))
+    # 世界竖直方向投影到相机平面，按高度带绘制倾斜地平线。
+    screen.fill("#195479")
+    slope = math.hypot(right.y,up.y)
+    if slope<.001:
+        if forward.y>0:
+            screen.fill("#12498c")
+    else:
+        n = pg.Vector2(right.y,-up.y)/slope
+        t = pg.Vector2(-n.y,n.x)*800
+        center = pg.Vector2(640,360)
+        offset = F*forward.y/slope
+        for low in range(-750,750,6):
+            if low+6+offset<0:
+                continue
+            a = center+n*max(low,-offset)
+            b = center+n*(low+7)
+            color = sky.get_at((0,max(0,min(1199,int(1199-(low+offset)*slope)))))
+            pg.draw.polygon(screen,color,[a-t,a+t,b+t,b-t])
     for x,z,w,h in islands:
         p = project(V(x,0,z))
         if not p or not -400<p[0]<1680 or p[1]>1050:
@@ -426,12 +504,15 @@ def render(g):
         scale = F/max(100,(V(x,0,z)-camera).dot(forward))
         a,b = p
         l,t = int(w*scale),int(h*scale)
-        pg.draw.polygon(screen,"#548598",[(a-l,b),(a-l//3,b-t),(a+l//3,b-t//2),(a+l,b)])
-        pg.draw.line(screen,"#92c6cc",(a-l,b),(a+l,b),2)
+        center = pg.Vector2(a,b)
+        side = pg.Vector2(cos(g.bank),-sin(g.bank))
+        high = pg.Vector2(-sin(g.bank),-cos(g.bank))
+        pg.draw.polygon(screen,"#548598",[center-side*l,center-side*l/3+high*t,center+side*l/3+high*t/2,center+side*l])
+        pg.draw.line(screen,"#92c6cc",center-side*l,center+side*l,2)
     for x,z in ripples:
         p = project(V(g.pos.x+(x-g.pos.x)%10000-5000,0,g.pos.z+(z-g.pos.z)%10000-5000))
         if p and 0<p[0]<W and 0<p[1]<H:
-            pg.draw.line(screen,"#4686a0",p,(p[0]+14,p[1]))
+            pg.draw.line(screen,"#4686a0",p,(p[0]+14*cos(g.bank),p[1]-14*sin(g.bank)))
     for e in g.enemies:
         p = project(e.pos)
         if p and 35<p[0]<1245 and 45<p[1]<675:
@@ -459,7 +540,7 @@ def render(g):
             pg.draw.circle(screen,"#ffb84f",xy,int(8*t)+1)
     jet(g.pos,g.yaw,g.pitch,g.bank)
     tip = project(gun_tip(g.pos,g.yaw,g.pitch,g.bank))
-    root = project(g.pos+forward*2+right*(1.55*cos(g.bank)+.85*sin(g.bank))+up*(.85*cos(g.bank)-1.55*sin(g.bank)))
+    root = project(g.pos+forward*2+right*1.55+up*.85)
     pg.draw.line(screen,"#192b42",root,tip,6)
     pg.draw.circle(screen,"#bccfda",tip,3)
     if g.gun>.034:
@@ -500,9 +581,10 @@ def render(g):
     if g.confirm:
         pg.draw.rect(screen,WHITE,(546,400,188,38),2)
         label("DESTROYED",640,418,22,WHITE,True)
-    vy = int(360+F*math.tan(g.aoa))
-    if 60<vy<700:
-        pg.draw.circle(screen,"#ffe494",(640,vy),7,2)
+    path = project(camera+g.motion*500)
+    if path:
+        pg.draw.circle(screen,"#ffe494",path,7,2)
+    label(f"BANK {math.degrees(g.bank):+.0f}°   PITCH {math.degrees(g.pitch):+.0f}°",905,455,15,WHITE,True)
     if g.stalled:
         label("失速   松开 C 和 W，按 Shift 加速",640,220,26,"#ffb54d",True)
     count = sum(l==1 for l in g.locks.values())
@@ -523,12 +605,23 @@ def render(g):
     pg.draw.polygon(screen,MINT,[(110,598),(105,611),(115,611)])
     for e in g.enemies:
         d = e.pos-g.pos
-        v = pg.Vector2(d.dot(right),-d.dot(axes(g.yaw,0)[0]))/45
+        v = pg.Vector2(d.dot(axes(g.yaw,0)[1]),-d.dot(axes(g.yaw,0)[0]))/45
         if v.length()>76:
             v.scale_to_length(76)
         pg.draw.circle(screen,RED if e is g.target else WHITE,(110+v.x,606+v.y),5)
-    if any(m.target is None for m in g.shots):
-        label("导弹来袭   [ F ] 释放干扰弹",640,112,28,"#ffdb76",True)
+    incoming = [m for m in g.shots if m.target is None]
+    if incoming:
+        threat = min(incoming,key=lambda m:m.pos.distance_to(g.pos))
+        delta = threat.pos-g.pos
+        label(f"MISSILE   {int(delta.length())} m    /    {int(threat.speed)} m/s    [F] 干扰弹",640,122,23,"#ffdb76",True)
+        for m in incoming:
+            d = m.pos-g.pos
+            bearing = math.atan2(d.dot(right),d.dot(forward))
+            a = pg.Vector2(sin(bearing),-cos(bearing))
+            tip = pg.Vector2(640,360)+a*155
+            pg.draw.polygon(screen,RED,[tip,tip-a.rotate(24)*18,tip-a.rotate(-24)*18])
+    elif g.evaded:
+        label("MISSILE EVADED",640,122,22,MINT,True)
     if g.pos.y<200:
         label("低空警告   W 拉起",640,175,26,RED,True)
     if g.flash:
@@ -541,7 +634,7 @@ def render(g):
         label("S K Y B R E A K    /    01    +    海峡拦截",640,120,20,MINT,True)
         label(title,640,205,68,WHITE,True)
         label("击落三批共 21 架敌机，保护海峡" if g.state=="READY" else f"任务用时  {g.time:.1f} 秒",640,289,24,WHITE,True)
-        label("A / D  转向      W / S  爬升与俯冲      Shift / B  加速      X  减速",640,375,21,WHITE,True)
+        label("A/D  方向舵     Q/E  滚转     W/S  俯仰      Shift / B  加速      X  减速",640,375,21,WHITE,True)
         label("Tab  切换目标      空格  三锁齐射      J  机炮      K  电磁炮      F  干扰弹",640,418,21,WHITE,True)
         label("按住 C 解除迎角限制   /   K 蓄力 1 秒   /   右键也可放干扰弹",640,465,19,MINT,True)
         pg.draw.rect(screen,MINT,(502,545,276,58),border_radius=5)
@@ -601,7 +694,7 @@ def main():
             from collections import defaultdict
             pressed = pg.key.get_pressed()
             keys = defaultdict(int)
-            for name in ("a","d","w","s","LEFT","RIGHT","UP","DOWN","LSHIFT","RSHIFT","b","c","j","k","x","f","SPACE"):
+            for name in ("a","d","q","e","w","s","LEFT","RIGHT","UP","DOWN","LSHIFT","RSHIFT","b","c","j","k","x","f","SPACE"):
                 key = getattr(pg,"K_"+name)
                 keys[key] = pressed[key] or key in taps
             keys[pg.K_f] |= pg.mouse.get_pressed()[2]
@@ -616,6 +709,3 @@ sounds = {}
 if __name__ == "__main__":
     main()
     pg.quit()
-
-
-
